@@ -10,7 +10,9 @@ lives in the browser's `localStorage` (session in `sessionStorage`).
 1. Unzip/copy this folder anywhere.
 2. Open **`index.html`** in any modern browser (double-click works — the app
    runs from `file://`).
-3. That's it. Demo data is seeded automatically on first load.
+3. That's it. The app starts **completely fresh** — no demo tournaments or
+   matches. Log in as the default admin (below) and create your first
+   tournament.
 
 > **Important:** `localStorage` is per-browser, per-device. Score and watch in
 > the **same browser**: open the scoring page in one tab and the public
@@ -18,28 +20,25 @@ lives in the browser's `localStorage` (session in `sessionStorage`).
 > (via the `storage` event + 2-second polling). To move data to another
 > device/browser, use Export/Import (below).
 
-## Default accounts (seeded on first load)
+## Default account (seeded on first load)
+
+A fresh install seeds **only** the default admin account, the global
+settings defaults, and empty tournaments/matches — no demo data:
 
 | Username | Password | Role |
 |---|---|---|
 | `admin` | `admin123` | Administrator |
-| `scorer1` | `scorer123` | User (Demo Scorer) |
-| `organizer1` | `organizer123` | User (Demo Organizer) |
 
-⚠️ **Change these passwords immediately** (Dashboard → Change password, or
+⚠️ **Change this password immediately** (Dashboard → Change password, or
 Admin → Users → Reset password) before using the app for a real tournament.
-There is no public sign-up — only an admin creates accounts.
+There is no public sign-up — only an admin creates accounts (Admin → Users),
+so create scorer/organizer accounts there as needed.
 
-Seeded content:
-
-- **Demo Premier League** — 4 teams × 11 players, round-robin fixtures, one
-  completed match with full ball-by-ball data (result + points table reflect
-  it), and `scorer1` assigned to an upcoming match.
-- **Fronture Short Pitch Cricket Tournament Season 2** (draft, 2026-12-16) —
-  6 teams × 8 placeholder players, settings squad 8 / players-per-team 8 /
-  6 overs, Group A + Group B round-robins, Semi-final 1 (A1 vs B2),
-  Semi-final 2 (B1 vs A2), and a TBD Final. Rename teams/players and fill in
-  knockout teams by editing each match.
+> **Upgrading from the earlier demo-seeded version?** On first load after
+> updating, the app automatically clears the old demo data (Demo Premier
+> League, demo users, and the pre-built Fronture draft **if you never edited
+> it**) so your page starts fresh. Anything you created or edited yourself
+> is kept — and can be deleted with the delete buttons below.
 
 ## Public viewing (no account needed)
 
@@ -64,8 +63,10 @@ Every button is gated by the central `can(action, resource)` helper in
 | Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
 | Score matches | – | – | ✓ | ✓ | ✓ | ✓ |
 | Assign co-organizers/scorers/viewers | – | – | – | ✓ | ✓ | ✓ |
+| Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ |
 | Delete tournament | – | – | – | – | ✓ | ✓ |
 | Manage users, global settings, activity log, full backup | – | – | – | – | – | ✓ |
+| Factory reset (erase everything, fresh start) | – | – | – | – | – | ✓ |
 
 \* Any logged-in user can create a tournament and becomes its owner — no
 assignment or approval needed. Assignments matter only for working on
@@ -73,6 +74,28 @@ assignment or approval needed. Assignments matter only for working on
 (admin-created) users. Private tournaments are visible only to the owner,
 assignees, and admins. Matches lock once live (admins can still edit;
 scoring corrections use Undo).
+
+## Deleting & resetting
+
+Everything destructive asks for confirmation first and writes an
+activity-log entry:
+
+- **Delete tournament** (owner/admin) — Tournament → **Settings** tab →
+  Danger zone (also in Organizer actions on the Overview tab and the Edit
+  tournament form). You must type the tournament's name to confirm. Deleting
+  permanently removes the tournament, **all its matches, and all their
+  scores**. Export the tournament JSON first if you might need it.
+- **Delete match** (owner/co-organizer/admin) — Fixtures tab or the match
+  page. Removes the match and its score; the points table updates
+  automatically.
+- **Reset score** (owner/co-organizer/admin) — Fixtures tab, match page, or
+  scoring page. Clears the ball-by-ball record and returns the match to
+  *upcoming* (toss and playing XIs are kept; any result is discarded), so
+  you can re-score from scratch.
+- **Factory reset** (admin only) — Admin → **Data** → Danger zone. Type
+  `RESET` to confirm: every user, tournament, match, and score in this
+  browser is erased and the app reseeds fresh with only the default admin
+  account. This is the guaranteed path to a completely clean page.
 
 ## Scoring a match (end-to-end)
 
@@ -144,6 +167,7 @@ matches between the tied teams).
 | `cricket_scores_<matchId>` | `{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[ballEvent…]}], currentInnings, status, updatedAt, updatedBy}` — derived state is recomputed by replaying `balls` through the engine |
 | `cricket_settings` | Global defaults object (see `js/settings.js`) |
 | `cricket_activity_log` | `[{id, at, userId, action, details}]` (latest 1000) |
+| `cricket_meta` | `{seedVersion, seededAt?, migratedAt?}` — seed generation marker (v2 = fresh start; drives the one-time demo-data cleanup on upgrade) |
 | `cricket_session` (sessionStorage) | `{userId}` |
 
 Ball event: `{batRuns, extraType: null|'wide'|'noball'|'bye'|'legbye'|'overthrow', extraRuns, wicket: null|{type, outPlayerId, outEnd, fielderId}, bowlerId, strikerId, nonStrikerId}`.
@@ -161,6 +185,7 @@ js/auth.js                  Login/logout, session, admin user management
 js/permissions.js           Central can(action, resource) + permission matrix
 js/app.js                   Router, all views, scoring UI, toasts/modals
 tests/scoring.test.js       Node tests for the engine + points (run: node tests/scoring.test.js)
+tests/storage.test.js       Node tests for seed/migration/reset (run: node tests/storage.test.js)
 README.md                   This file
 ```
 
@@ -173,21 +198,25 @@ Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|
 
 ```
 node tests/scoring.test.js
+node tests/storage.test.js
 ```
 
-Covers legal-ball counting (wides/no-balls), strike rotation, run-out
-replacement end, free-hit restrictions, bowler consecutive/max-overs
+Scoring tests cover legal-ball counting (wides/no-balls), strike rotation,
+run-out replacement end, free-hit restrictions, bowler consecutive/max-overs
 blocking, maidens with byes, all-out in an 8-player match (7 wickets),
 target chase by wickets, ties, retired hurt, undo-by-replay, NRR full-quota
 rule, bonus points, head-to-head tiebreakers, and settings inheritance.
+Storage tests cover the fresh v2 seed (admin only), the one-time v1 demo-data
+migration (including preserving an edited Fronture draft), migration
+idempotency, factory reset, score reset, and delete cascades.
 
 ## Known limitations (read before real use)
 
 - **Client-side auth is demo-grade, not real security.** Passwords are
   stored as a simple synchronous hash in localStorage; anyone with access to
   the browser/device can read or alter the data. Use this for friendly/
-  office tournaments, not for anything adversarial. Change the seeded
-  passwords.
+  office tournaments, not for anything adversarial. Change the default
+  admin password.
 - **Data lives in one browser.** Clearing site data deletes it — export
   backups regularly. There is no sync between devices except manual
   export/import. Live cross-tab updates work within one browser; viewers on

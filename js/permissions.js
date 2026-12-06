@@ -15,7 +15,8 @@
  * fixtures.generate     –       –       –       ✓       ✓      ✓
  * match.create          –       –       –       ✓       ✓      ✓
  * match.edit (pre-live) –       –       –       ✓       ✓      ✓    (live/completed: admin only)
- * match.delete          –       –       –       ✓       ✓      ✓    (pre-live; admin anytime)
+ * match.delete          –       –       –       ✓       ✓      ✓    (any status; confirm modal required)
+ * score.reset           –       –       –       ✓       ✓      ✓    (clears score, match back to upcoming)
  * match.score           –       –       ✓       ✓       ✓      ✓    (scorer = tournament scorer OR match scorer list)
  * tournament.assign     –       –       –       ✓       ✓      ✓
  * match.assignScorer    –       –       –       ✓       ✓      ✓
@@ -25,6 +26,7 @@
  * settings.global       –       –       –       –       –      ✓
  * activity.view         –       –       –       –       –      ✓
  * data.export/import    –       –       –       –       –      ✓    (full dataset)
+ * data.reset            –       –       –       –       –      ✓    (factory reset to fresh seed; type RESET)
  *
  * Resource shapes:
  *   can('tournament.create')                       -> logged-in check
@@ -90,9 +92,13 @@
         if (match.status === 'upcoming') return organizer;
         return role === 'admin'; // locked once live, except admin
       case 'match.delete':
-        if (!match) return organizer;
-        if (match.status === 'upcoming') return organizer;
-        return role === 'admin';
+        // Organizers (owner / co-organizer / admin) may delete a match in
+        // any state — e.g. removing a wrongly-created or demo match. The UI
+        // always requires a confirmation first.
+        return organizer;
+      case 'score.reset':
+        // Clear a match's score and send it back to 'upcoming' (toss/XI kept).
+        return organizer;
       case 'match.score':
         if (!match) return false;
         if (organizer) return true;
@@ -106,6 +112,7 @@
       case 'activity.view':
       case 'data.export':
       case 'data.import':
+      case 'data.reset':
         return isAdmin(user);
       default:
         return false;

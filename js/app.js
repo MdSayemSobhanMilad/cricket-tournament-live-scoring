@@ -84,6 +84,56 @@
     $('#cm-cancel').onclick = closeModal;
     $('#cm-ok').onclick = function () { closeModal(); onOk(); };
   }
+  // Stronger confirmation for irreversible deletes: the confirm button stays
+  // disabled until the user types `expected` exactly.
+  function typedConfirmModal(title, message, expected, okLabel, onOk) {
+    openModal('<h3>' + esc(title) + '</h3><p>' + esc(message) + '</p>' +
+      '<label for="tc-input">Type <strong>' + esc(expected) + '</strong> to confirm</label>' +
+      '<input type="text" id="tc-input" autocomplete="off">' +
+      '<div class="row" style="justify-content:flex-end;margin-top:1rem">' +
+      '<button class="btn" id="tc-cancel">Cancel</button>' +
+      '<button class="btn btn-danger" id="tc-ok" disabled>' + esc(okLabel || 'Delete') + '</button></div>');
+    var input = $('#tc-input'), okBtn = $('#tc-ok');
+    input.addEventListener('input', function () { okBtn.disabled = input.value.trim() !== expected; });
+    $('#tc-cancel').onclick = closeModal;
+    okBtn.onclick = function () { if (input.value.trim() !== expected) return; closeModal(); onOk(); };
+    input.focus();
+  }
+
+  /* ---------- destructive-action flows (shared by every delete/reset button) ---------- */
+  function deleteTournamentFlow(t) {
+    var ms = matchesOf(t.id);
+    var scoreCount = ms.filter(function (m) { return !!Storage.loadScore(m.id); }).length;
+    typedConfirmModal('Delete tournament?',
+      'This permanently deletes "' + t.name + '", its ' + ms.length + ' match(es), and ' +
+      scoreCount + ' score record(s). This cannot be undone.',
+      t.name, 'Delete tournament', function () {
+        if (!can('tournament.delete', { tournament: t })) return toast('Not allowed.', 'error');
+        Storage.deleteTournament(t.id);
+        Storage.logActivity(user().id, 'tournament.delete', t.name + ' (' + ms.length + ' matches)');
+        toast('Tournament deleted.'); navigate('#/tournaments'); render();
+      });
+  }
+  function deleteMatchFlow(t, m, after) {
+    confirmModal('Delete match?',
+      'Delete "' + matchTitle(t, m) + '"? Its score data will be removed and the points table updated. This cannot be undone.',
+      'Delete match', function () {
+        if (!can('match.delete', { match: m, tournament: t })) return toast('Not allowed.', 'error');
+        Storage.deleteMatch(m.id);
+        Storage.logActivity(user().id, 'match.delete', matchTitle(t, m));
+        toast('Match deleted.'); if (after) after(); else render();
+      });
+  }
+  function resetScoreFlow(t, m, after) {
+    confirmModal('Reset score?',
+      'Clear all scoring for "' + matchTitle(t, m) + '"? The match returns to upcoming — toss and playing XIs are kept, any result is removed. This cannot be undone.',
+      'Reset score', function () {
+        if (!can('score.reset', { match: m, tournament: t })) return toast('Not allowed.', 'error');
+        Storage.resetScore(m.id);
+        Storage.logActivity(user().id, 'score.reset', matchTitle(t, m));
+        toast('Score reset — match is upcoming again.'); if (after) after(); else render();
+      });
+  }
   function downloadJSON(filename, obj) {
     var blob = new Blob([JSON.stringify(obj, null, 2)], { type: 'application/json' });
     var a = document.createElement('a');
@@ -286,7 +336,9 @@
       : '<div class="empty">No live matches right now. When a scorer starts a match, it appears here and updates in real time.</div>';
     html += '<h2>Tournaments</h2>';
     html += ongoing.length ? '<div class="grid grid-2">' + ongoing.map(tournamentCard).join('') + '</div>'
-      : '<div class="empty">No tournaments yet.</div>';
+      : '<div class="empty"><h3>No tournaments yet</h3><p>This app starts fresh — nothing is here until a tournament is created. ' +
+        (u ? 'Create the first one to get started.</p><p><a class="btn btn-primary" href="#/tournament/new">+ Create tournament</a></p>'
+           : 'Log in as admin to create the first one.</p><p><a class="btn btn-primary" href="#/login">Login</a></p>') + '</div>';
     html += '<h2>Upcoming matches</h2>';
     html += upcoming.length ? '<div class="grid grid-2">' + upcoming.map(function (m) { return matchCard(tById[m.tournamentId], m); }).join('') + '</div>'
       : '<div class="empty">No upcoming matches scheduled.</div>';
@@ -309,7 +361,8 @@
     var html = '<div class="row spread"><h1>Tournaments</h1>' +
       (can('tournament.create') ? '<a class="btn btn-primary" href="#/tournament/new">+ New tournament</a>' : '') + '</div>';
     html += tournaments.length ? '<div class="grid grid-2">' + tournaments.map(tournamentCard).join('') + '</div>'
-      : '<div class="empty">No tournaments visible. ' + (u ? 'Create the first one!' : 'Log in to create one.') + '</div>';
+      : '<div class="empty"><h3>No tournaments yet</h3><p>' + (u ? 'Create the first one to get started.' : 'Log in as admin to create the first one.') + '</p>' +
+        (u ? '<p><a class="btn btn-primary" href="#/tournament/new">+ Create tournament</a></p>' : '<p><a class="btn btn-primary" href="#/login">Login</a></p>') + '</div>';
     app.innerHTML = html;
   }
 
@@ -349,6 +402,7 @@
         '<a class="btn btn-sm" href="#/match/new?tournament=' + t.id + '">+ New match</a>' +
         '<button class="btn btn-sm" id="btn-clone">Clone settings…</button>' +
         (can('tournament.export', { tournament: t }) ? '<button class="btn btn-sm" id="btn-export-t">Export tournament JSON</button>' : '') +
+        (can('tournament.delete', { tournament: t }) ? '<button class="btn btn-sm btn-danger" id="btn-delete-t">Delete tournament</button>' : '') +
         '</div><label for="status-select">Tournament status</label><div class="row">' +
         '<select id="status-select" style="width:auto">' + ['draft', 'ongoing', 'completed', 'archived'].map(function (s) {
           return '<option value="' + s + '"' + (t.status === s ? ' selected' : '') + '>' + s + '</option>';
@@ -370,6 +424,8 @@
     if (be) be.onclick = function () { downloadJSON('tournament-' + t.id + '.json', Storage.exportTournament(t.id)); toast('Tournament exported.'); };
     var bc = $('#btn-clone');
     if (bc) bc.onclick = function () { cloneTournamentModal(t); };
+    var bdt = $('#btn-delete-t');
+    if (bdt) bdt.onclick = function () { deleteTournamentFlow(t); };
   }
 
   function cloneTournamentModal(t) {
@@ -419,6 +475,7 @@
           (can('match.setup', { match: m, tournament: t }) && m.status === 'upcoming' ? '<a class="btn btn-sm" href="#/match/' + m.id + '/setup">Setup</a>' : '') +
           (can('match.score', { match: m, tournament: t }) && m.status !== 'completed' ? '<a class="btn btn-sm btn-primary" href="#/match/' + m.id + '/score">Score</a>' : '') +
           (can('match.edit', { match: m, tournament: t }) ? '<a class="btn btn-sm" href="#/match/' + m.id + '/edit">Edit</a>' : '') +
+          (can('score.reset', { match: m, tournament: t }) && Storage.loadScore(m.id) ? '<button class="btn btn-sm" data-reset-score="' + m.id + '">Reset score</button>' : '') +
           (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-sm btn-danger" data-del-match="' + m.id + '">Delete</button>' : '') +
           '</div></td></tr>';
       });
@@ -428,12 +485,13 @@
     $all('[data-del-match]', body).forEach(function (btn) {
       btn.onclick = function () {
         var m = Storage.getMatch(btn.getAttribute('data-del-match'));
-        confirmModal('Delete match?', 'Delete "' + matchTitle(t, m) + '"? Its score data will be removed.', 'Delete', function () {
-          if (!can('match.delete', { match: m, tournament: t })) return toast('Not allowed.', 'error');
-          Storage.deleteMatch(m.id);
-          Storage.logActivity(user().id, 'match.delete', matchTitle(t, m));
-          toast('Match deleted.'); render();
-        });
+        if (m) deleteMatchFlow(t, m);
+      };
+    });
+    $all('[data-reset-score]', body).forEach(function (btn) {
+      btn.onclick = function () {
+        var m = Storage.getMatch(btn.getAttribute('data-reset-score'));
+        if (m) resetScoreFlow(t, m);
       };
     });
     var rr = $('#gen-rr');
@@ -673,11 +731,23 @@
 
   function tabTournamentSettings(body, t) {
     var canEdit = can('tournament.settings', { tournament: t });
-    body.innerHTML = '<div class="card"><h2>Tournament settings</h2>' +
+    var html = '<div class="card"><h2>Tournament settings</h2>' +
       '<p class="small muted">Values inherit Global → Tournament → Match. Badges show where each effective value comes from. ' +
       (canEdit ? 'Use Set to override at tournament level, Reset to go back to the global value.' : 'Only the owner, co-organizers, or an admin can change these.') + '</p>' +
       settingsEditorHTML('tournament', t, null) + '</div>';
+    if (can('tournament.delete', { tournament: t })) {
+      var ms = matchesOf(t.id);
+      var scoreCount = ms.filter(function (m) { return !!Storage.loadScore(m.id); }).length;
+      html += '<div class="card card-danger"><h2>Danger zone</h2>' +
+        '<p class="small muted">Deleting this tournament permanently removes it, its ' + ms.length +
+        ' match(es), and ' + scoreCount + ' score record(s). This cannot be undone. ' +
+        'Export the tournament JSON first if you might need it later.</p>' +
+        '<button class="btn btn-danger" id="btn-delete-t-settings">Delete tournament</button></div>';
+    }
+    body.innerHTML = html;
     wireSettingsEditor(body, 'tournament', t, null, canEdit);
+    var bd = $('#btn-delete-t-settings');
+    if (bd) bd.onclick = function () { deleteTournamentFlow(t); };
   }
 
   function tabAssignments(body, t) {
@@ -793,14 +863,7 @@
       }
     };
     var del = $('#f-delete');
-    if (del) del.onclick = function () {
-      confirmModal('Delete tournament?', 'Delete "' + t.name + '" with all its matches and scores? This cannot be undone.', 'Delete', function () {
-        if (!can('tournament.delete', { tournament: t })) return toast('Not allowed.', 'error');
-        Storage.deleteTournament(t.id);
-        Storage.logActivity(user().id, 'tournament.delete', t.name);
-        toast('Tournament deleted.'); navigate('#/tournaments');
-      });
-    };
+    if (del) del.onclick = function () { deleteTournamentFlow(t); };
   }
 
   /* ---------- Match form / setup ---------- */
@@ -1150,6 +1213,8 @@
       (can('match.score', { match: m, tournament: t }) && m.status !== 'completed' ? '<a class="btn btn-primary" href="#/match/' + m.id + '/score">Open scoring</a>' : '') +
       (can('match.setup', { match: m, tournament: t }) && m.status === 'upcoming' ? '<a class="btn" href="#/match/' + m.id + '/setup">Match setup</a>' : '') +
       (can('match.edit', { match: m, tournament: t }) ? '<a class="btn" href="#/match/' + m.id + '/edit">Edit match</a>' : '') +
+      (can('score.reset', { match: m, tournament: t }) && score ? '<button class="btn" id="btn-reset-score">Reset score</button>' : '') +
+      (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-danger" id="btn-delete-match">Delete match</button>' : '') +
       '<button class="btn" id="btn-print">🖨 Print scorecard</button></div>';
     if (m.result) html += '<div class="result-banner">🏆 ' + esc(m.result.text) + '</div>';
     if (!score || !score.innings.length) {
@@ -1175,6 +1240,12 @@
     html += scorersPanelHTML(t, m);
     app.innerHTML = html;
     $('#btn-print').onclick = function () { window.print(); };
+    var brs = $('#btn-reset-score');
+    if (brs) brs.onclick = function () { resetScoreFlow(t, Storage.getMatch(m.id)); };
+    var bdm = $('#btn-delete-match');
+    if (bdm) bdm.onclick = function () {
+      deleteMatchFlow(t, Storage.getMatch(m.id), function () { navigate('#/tournament/' + t.id + '?tab=fixtures'); render(); });
+    };
     wireScorersPanel(app, t, m);
     if (m.status === 'live') {
       var lastSeen = score ? score.updatedAt : '';
@@ -1232,6 +1303,7 @@
 
     var html = '<p class="small"><a href="#/match/' + m.id + '">← Public scorecard</a> · ' + esc(t.name) + '</p>' +
       '<div class="row spread"><h1>Scoring · Innings ' + (score.currentInnings + 1) + '</h1><span class="badge badge-live">● LIVE</span></div>' +
+      (can('score.reset', { match: m, tournament: t }) ? '<div class="row no-print" style="margin-bottom:.6rem"><button class="btn btn-sm" id="btn-reset-score-scoring">Reset score (start over)</button></div>' : '') +
       '<div class="card"><span class="score-head">' + esc(batTeamName) + ' ' + s.runs + '/' + s.wickets + '</span> <span class="score-sub">(' + s.overs + ' ov)</span>' +
       (s.freeHitNext && !s.inningsEnded ? ' <span class="badge badge-freehit">FREE HIT</span>' : '') +
       '<div class="score-sub">CRR ' + s.crr.toFixed(2) +
@@ -1303,6 +1375,13 @@
       scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
       render();
     }
+    var brss = $('#btn-reset-score-scoring');
+    if (brss) brss.onclick = function () {
+      resetScoreFlow(t, Storage.getMatch(m.id), function () {
+        scoringSession = null;
+        navigate('#/match/' + m.id + '/setup'); render();
+      });
+    };
     function applyAndSave(ball) {
       if (!can('match.score', { match: Storage.getMatch(m.id), tournament: t })) return toast('Not allowed.', 'error');
       // Multi-scorer safety: someone else may have scored since we loaded.
@@ -1522,7 +1601,7 @@
       '<label for="li-user">Username</label><input type="text" id="li-user" autocomplete="username" required>' +
       '<label for="li-pass">Password</label><input type="password" id="li-pass" autocomplete="current-password" required>' +
       '<button class="btn btn-primary" type="submit" style="margin-top:1rem;width:100%">Login</button></form>' +
-      '<p class="small muted" style="margin-top:1rem">Demo accounts — admin / admin123 · scorer1 / scorer123 · organizer1 / organizer123.<br>' +
+      '<p class="small muted" style="margin-top:1rem">Fresh install? Log in as <strong>admin / admin123</strong>, then change the password and create accounts for your scorers.<br>' +
       'There is no public sign-up: an admin creates accounts. Visitors can watch matches without logging in.</p></div>';
     $('#login-form').onsubmit = function (e) {
       e.preventDefault();
@@ -1684,8 +1763,11 @@
         return '<div class="row spread" style="border-bottom:1px solid var(--line);padding:.4rem 0"><span>' + esc(t.name) + '</span>' +
           '<button class="btn btn-sm" data-export-t="' + t.id + '">Export JSON</button></div>';
       }).join('') : '<div class="empty">No tournaments.</div>') + '</div>' +
-      '<div class="card"><h3>Danger zone</h3><p class="small muted">Reset this browser to fresh demo seed data (deletes everything stored here).</p>' +
-      '<button class="btn btn-danger" id="btn-reset">Reset to demo seed</button></div>';
+      '<div class="card card-danger"><h3>Danger zone — factory reset</h3>' +
+      '<p class="small muted">Erase <strong>all</strong> cricket data in this browser — every user, tournament, match, and score — ' +
+      'and start completely fresh with only the default admin account (<code>admin</code> / <code>admin123</code>). ' +
+      'Export a full backup first if you might need this data again.</p>' +
+      '<button class="btn btn-danger" id="btn-factory-reset">Reset app data…</button></div>';
     $('#btn-export-all').onclick = function () {
       downloadJSON('cricket-backup-' + new Date().toISOString().slice(0, 10) + '.json', Storage.exportDataset());
       Storage.logActivity(user().id, 'data.export', 'Full dataset exported');
@@ -1715,15 +1797,15 @@
         toast('Tournament exported.');
       };
     });
-    $('#btn-reset').onclick = function () {
-      confirmModal('Reset to demo seed?', 'Delete all cricket data in this browser and reseed demo data?', 'Reset', function () {
-        var keysToRemove = [];
-        for (var ki = 0; ki < localStorage.length; ki++) { var kk = localStorage.key(ki); if (kk && kk.indexOf('cricket_') === 0) keysToRemove.push(kk); }
-        keysToRemove.forEach(function (k) { localStorage.removeItem(k); });
-        try { sessionStorage.removeItem(Storage.KEYS.session); } catch (e) {}
-        Storage.seedIfNeeded();
-        toast('Demo data restored.'); navigate('#/'); render();
-      });
+    $('#btn-factory-reset').onclick = function () {
+      typedConfirmModal('Reset app data?',
+        'This permanently deletes every user, tournament, match, and score stored in this browser, then reseeds a fresh app with only the admin account. You will be logged out.',
+        'RESET', 'Reset everything', function () {
+          if (!can('data.reset')) return toast('Admin only.', 'error');
+          Storage.factoryReset();
+          toast('App reset — fresh start. Log in as admin / admin123.');
+          navigate('#/'); render();
+        });
     };
   }
 
