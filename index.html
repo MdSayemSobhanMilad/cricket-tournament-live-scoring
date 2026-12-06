@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Cricket Tournament &amp; Live Scoring</title>
+<meta name="description" content="Browser-only cricket tournament management and live ball-by-ball scoring. No backend — everything runs in your browser.">
+<link rel="stylesheet" href="css/styles.css">
+</head>
+<body>
+<header class="site-header">
+  <div class="header-inner">
+    <a class="logo" href="#/">🏏 Cricket Tournaments</a>
+    <nav class="main-nav" id="main-nav" aria-label="Main"></nav>
+  </div>
+</header>
+<main class="container" id="app" aria-live="polite"></main>
+<footer class="site-footer">
+  Browser-only app — data is stored in this browser (localStorage). Use Export/Import to back up or move devices.
+  Public visitors can watch live and completed matches without an account.
+</footer>
+<div id="modal-root"></div>
+<div id="toast-root" aria-live="polite"></div>
+<!-- Classic scripts (not modules) so the app runs from file:// everywhere. Load order matters. -->
+<script src="js/scoring.js"></script>
+<script src="js/points.js"></script>
+<script src="js/settings.js"></script>
+<script src="js/storage.js"></script>
+<script src="js/auth.js"></script>
+<script src="js/permissions.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
