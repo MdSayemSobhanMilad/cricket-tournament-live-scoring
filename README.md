@@ -61,7 +61,7 @@ Every button is gated by the central `can(action, resource)` helper in
 | Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓ |
 | Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ |
 | Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
-| Score matches | – | – | ✓ | ✓ | ✓ | ✓ |
+| Score matches (incl. unlimited undo while live) | – | – | ✓ | ✓ | ✓ | ✓ |
 | Assign co-organizers/scorers/viewers | – | – | – | ✓ | ✓ | ✓ |
 | Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ |
 | Delete tournament | – | – | – | – | ✓ | ✓ |
@@ -73,7 +73,8 @@ assignment or approval needed. Assignments matter only for working on
 *someone else's* tournament. Assignments pick only from existing
 (admin-created) users. Private tournaments are visible only to the owner,
 assignees, and admins. Matches lock once live (admins can still edit;
-scoring corrections use Undo).
+scoring corrections use Undo while live — undo locks once the result is
+final, after which Reset score is the correction path).
 
 ## Deleting & resetting
 
@@ -91,7 +92,8 @@ activity-log entry:
 - **Reset score** (owner/co-organizer/admin) — Fixtures tab, match page, or
   scoring page. Clears the ball-by-ball record and returns the match to
   *upcoming* (toss and playing XIs are kept; any result is discarded), so
-  you can re-score from scratch.
+  you can re-score from scratch. This is the only correction path after a
+  match is completed, since Undo locks once the result is final.
 - **Factory reset** (admin only) — Admin → **Data** → Danger zone. Type
   `RESET` to confirm: every user, tournament, match, and score in this
   browser is erased and the app reseeds fresh with only the default admin
@@ -112,8 +114,14 @@ activity-log entry:
    (only run-out/retired-hurt allowed; a wide keeps the free hit alive),
    bowler consecutive-over and max-overs rules, maidens, partnerships, CRR/
    RRR, fall of wickets, and extras are handled by the engine. **Undo**
-   removes the last ball. Every ball is saved immediately — refresh
-   mid-match and you resume exactly.
+   removes one ball per tap with **no limit** while the match is live —
+   it can go all the way back to the start of the match, crossing innings
+   boundaries (undoing past innings 2's first ball reopens innings 1) and
+   resetting the match to *upcoming* with setup kept at ball zero. The
+   button shows how many balls are currently scored. Undo **locks once
+   the result is final** (match completed) — after that, corrections need
+   **Reset score** (admin/owner/co-organizer) and a re-score. Every ball
+   is saved immediately — refresh mid-match and you resume exactly.
 5. Innings end automatically (overs / all-out / target). At the break, set
    the chasing batting order and start innings 2. On completion the result
    (win by runs/wickets, tie, or no-result) is computed and the points table
@@ -208,7 +216,10 @@ target chase by wickets, ties, retired hurt, undo-by-replay, NRR full-quota
 rule, bonus points, head-to-head tiebreakers, and settings inheritance.
 Storage tests cover the fresh v2 seed (admin only), the one-time v1 demo-data
 migration (including preserving an edited Fronture draft), migration
-idempotency, factory reset, score reset, and delete cascades.
+idempotency, factory reset, score reset, delete cascades, and unlimited
+undo (exact state restoration per ball, undo to ball zero resetting the
+match to upcoming, crossing innings boundaries, lock after completion,
+permission/conflict guards, manually-ended innings reopening).
 
 ## Known limitations (read before real use)
 
@@ -227,3 +238,5 @@ idempotency, factory reset, score reset, and delete cascades.
   settings). Knockout TBD slots are filled manually by editing the match.
 - Ball-by-ball corrections are via Undo (re-enter the ball); there is no
   arbitrary ball editing, by design, to keep the event log consistent.
+  Undo is unlimited while the match is live but locks once the result is
+  final — completed matches are corrected with Reset score + re-score.

@@ -953,7 +953,10 @@
       ' · ' + (settings.oversPerInnings == null ? 'Unlimited overs' : settings.oversPerInnings + ' overs') +
       ' · ' + ppt + ' players per team · ' + ballTypeIcon(settings.ballType) + ' ' + esc(settings.ballType) + ' ball</p>';
     if (!canSetup) html += '<div class="empty">Only organizers and assigned scorers can set up this match. You can still view the scorecard.</div>';
-    if (locked) html += '<div class="card"><strong>Locked:</strong> this match is ' + esc(m.status) + '. Setup can no longer change (admins excepted). Scoring corrections use Undo on the scoring page.</div>';
+    if (locked) html += '<div class="card"><strong>Locked:</strong> this match is ' + esc(m.status) + '. Setup can no longer change (admins excepted). ' +
+      (m.status === 'completed'
+        ? 'The result is final, so undo is locked — corrections need Reset score (admin/owner/co-organizer), then re-score.'
+        : 'Scoring corrections use Undo on the scoring page (unlimited while live).') + '</div>';
     if (!m.teamAId || !m.teamBId) {
       html += '<div class="card"><strong>Teams TBD.</strong> Edit the match to fill in both teams before setup.' +
         (can('match.edit', { match: m, tournament: t }) ? ' <a class="btn btn-sm btn-primary" href="#/match/' + m.id + '/edit">Edit match</a>' : '') + '</div>';
@@ -1217,6 +1220,9 @@
       (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-danger" id="btn-delete-match">Delete match</button>' : '') +
       '<button class="btn" id="btn-print">🖨 Print scorecard</button></div>';
     if (m.result) html += '<div class="result-banner">🏆 ' + esc(m.result.text) + '</div>';
+    if (m.status === 'completed' && can('match.score', { match: m, tournament: t })) {
+      html += '<p class="small muted no-print">Undo is locked once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score above and re-score it.</p>';
+    }
     if (!score || !score.innings.length) {
       html += '<div class="empty">This match has not started yet.' +
         (m.battingFirstTeamId ? ' ' + esc(teamName(t, m.battingFirstTeamId)) + ' will bat first.' : '') + '</div>';
@@ -1260,6 +1266,17 @@
   /* ---------- Live scoring ---------- */
   var scoringSession = null; // {matchId, loadedUpdatedAt, pickedBatterId, pickedBowlerId, inn2Order}
 
+  // Unlimited undo while live: one tap removes one ball, all the way back
+  // to ball zero (crossing innings boundaries). The label shows how many
+  // balls are currently scored = the remaining undo depth. Locked once
+  // the match is completed (Storage.undoLastBall enforces it too).
+  function undoButtonHTML(score, labelPrefix) {
+    var total = Storage.ballCount(score);
+    if (!total) return '<button class="btn" type="button" id="btn-undo" disabled>↩ Undo (no balls yet)</button>';
+    return '<button class="btn" type="button" id="btn-undo">↩ ' + (labelPrefix || 'Undo last ball') +
+      ' (' + total + ' ball' + (total === 1 ? '' : 's') + ' scored)</button>';
+  }
+
   function loadScoringState(t, m) {
     var score = Storage.loadScore(m.id);
     if (!score || !score.innings.length) return { score: score, state: null };
@@ -1283,7 +1300,9 @@
       return;
     }
     if (m.status === 'completed') {
-      app.innerHTML = '<div class="empty"><h2>Match completed</h2><p>' + esc(m.result ? m.result.text : '') + '</p><p><a class="btn" href="#/match/' + m.id + '">View scorecard</a></p></div>';
+      app.innerHTML = '<div class="empty"><h2>Match completed</h2><p>' + esc(m.result ? m.result.text : '') + '</p>' +
+        '<p class="small muted">Undo is locked once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score on the scorecard and re-score it.</p>' +
+        '<p><a class="btn" href="#/match/' + m.id + '">View scorecard</a></p></div>';
       return;
     }
     if (m.status === 'upcoming') {
@@ -1325,7 +1344,8 @@
       } else {
         html += '<div class="card"><h2>Innings complete</h2><p>Final score: ' + s.runs + '/' + s.wickets + ' (' + s.overs + ' ov).</p>' +
           '<div class="row"><button class="btn btn-primary" id="btn-finish">Finish match &amp; compute result</button>' +
-          '<button class="btn" id="btn-undo">↩ Undo last ball</button></div></div>';
+          undoButtonHTML(score) + '</div>' +
+          '<p class="small muted">Undo stays available until you finish the match — once the result is final it locks, and corrections need Reset score.</p></div>';
       }
     } else if (state.pendingBatterEnd) {
       var avail = Scoring.getAvailableBatters(state);
@@ -1334,7 +1354,7 @@
           var b = state.batting[pid];
           return '<button class="btn" data-pick-batter="' + pid + '">' + esc(playerName(t, pid)) + (b && b.retiredHurt ? ' (retired hurt — returning)' : '') + '</button>';
         }).join('') : '<span class="muted">No batters available.</span>') + '</div>' +
-        '<div class="row" style="margin-top:.7rem"><button class="btn" id="btn-undo">↩ Undo last ball</button></div></div>';
+        '<div class="row" style="margin-top:.7rem">' + undoButtonHTML(score) + '</div></div>';
     } else if (state.pendingBowler) {
       var elig = Scoring.getEligibleBowlers(state, innMeta.bowlingXI);
       html += '<div class="card"><h2>Next bowler</h2><p class="muted">Over complete. Bowlers who bowled the previous over or hit the max-overs limit are disabled.</p><div class="row">' +
@@ -1342,7 +1362,7 @@
           return '<button class="btn" data-pick-bowler="' + e.playerId + '"' + (e.eligible ? '' : ' disabled title="' + esc(e.reason) + '"') + '>' +
             esc(playerName(t, e.playerId)) + (e.eligible ? '' : ' <span class="small">(' + esc(e.reason) + ')</span>') + '</button>';
         }).join('') + '</div>' +
-        '<div class="row" style="margin-top:.7rem"><button class="btn" id="btn-undo">↩ Undo last ball</button></div></div>';
+        '<div class="row" style="margin-top:.7rem">' + undoButtonHTML(score) + '</div></div>';
     } else {
       var ex = settings.extrasEnabled || {};
       html += '<div class="card"><h2 style="margin-top:0">Ball</h2>' +
@@ -1358,7 +1378,7 @@
         (ex.overthrows ? '<button class="extra-btn" data-extra="overthrow">Overthrow</button>' : '') +
         '</div>' +
         '<button class="score-btn wicket-btn" id="btn-wicket" style="width:100%;margin-top:.6rem">WICKET</button>' +
-        '<div class="row" style="margin-top:.8rem"><button class="btn" id="btn-undo">↩ Undo last ball</button>' +
+        '<div class="row" style="margin-top:.8rem">' + undoButtonHTML(score) +
         '<button class="btn" id="btn-end-innings">End innings</button>' +
         '<button class="btn btn-danger" id="btn-nr">No result</button></div></div>';
     }
@@ -1424,18 +1444,40 @@
     });
     var bu = $('#btn-undo');
     if (bu) bu.onclick = function () {
-      var sc = Storage.loadScore(m.id);
-      var inn = sc.innings[sc.currentInnings];
-      if (inn.balls.length) {
-        inn.balls.pop(); delete inn.endedManually;
-      } else if (sc.currentInnings === 1) {
-        sc.innings.pop(); sc.currentInnings = 0;
-        if (sc.innings[0].balls.length) sc.innings[0].balls.pop();
-        delete sc.innings[0].endedManually;
-      } else return toast('Nothing to undo.', 'error');
-      Storage.saveScore(sc, user().id);
-      Storage.logActivity(user().id, 'match.undo', matchTitle(t, m));
-      toast('Last ball undone.'); refreshAfterSave();
+      if (bu.disabled) return;
+      var wasEnded = s.inningsEnded, wasInnings = score.currentInnings;
+      var res = Storage.undoLastBall(m.id, user(), scoringSession.loadedUpdatedAt);
+      if (!res.ok) {
+        if (res.reason === 'conflict') {
+          toast('Score was updated by ' + userName(res.updatedBy) + ' at ' + fmtTime(res.updatedAt) + ' — reloading latest.', 'error');
+          scoringSession.loadedUpdatedAt = res.updatedAt;
+          scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
+          render();
+        } else if (res.reason === 'match-completed') {
+          toast('Match is completed — undo is locked. Use Reset score to correct it.', 'error');
+        } else if (res.reason === 'not-allowed') {
+          toast('Not allowed.', 'error');
+        } else {
+          toast('Nothing to undo.', 'error');
+        }
+        return;
+      }
+      Storage.logActivity(user().id, 'match.undo', matchTitle(t, m) + ' · ' + res.ballsRemaining +
+        ' ball(s) remain' + (res.matchResetToUpcoming ? ' · reset to start' : res.inningsReopened ? ' · innings reopened' : ''));
+      if (res.matchResetToUpcoming) {
+        toast('Match reset to start — setup kept.');
+        scoringSession = null;
+        navigate('#/match/' + m.id + '/setup'); render();
+        return;
+      }
+      // Reopened = crossed back into innings 1, cleared a manual end, or
+      // removed the ball that had ended the current innings.
+      if (res.inningsReopened || (wasEnded && res.currentInnings === wasInnings)) {
+        toast('Innings ' + (res.currentInnings + 1) + ' reopened.');
+      } else {
+        toast('Last ball undone.');
+      }
+      refreshAfterSave();
     };
     var bei = $('#btn-end-innings');
     if (bei) bei.onclick = function () {
@@ -1487,7 +1529,7 @@
       '<div><label for="inn2-nonstriker">Opening non-striker</label><select id="inn2-nonstriker">' + opts(order, order[1]) + '</select></div>' +
       '<div><label for="inn2-bowler">Opening bowler (' + esc(teamName(t, bowlTeam)) + ')</label><select id="inn2-bowler">' + opts(m.playingXI[bowlTeam] || [], (m.playingXI[bowlTeam] || []).slice(-1)[0]) + '</select></div></div>' +
       '<div class="row" style="margin-top:.8rem"><button class="btn btn-primary" type="submit">Start innings 2 →</button>' +
-      '<button class="btn" type="button" id="btn-undo-break">↩ Undo last ball of innings 1</button></div></form></div>';
+      undoButtonHTML(score, 'Undo last ball of innings 1') + '</div></form></div>';
   }
   function wireInningsBreak(app, t, m, refreshAfterSave) {
     $all('[data-inn2-move]', app).forEach(function (btn) {
@@ -1498,13 +1540,8 @@
         order.splice(i, 1); order.splice(j, 0, pid); render();
       };
     });
-    var ub = $('#btn-undo-break');
-    if (ub) ub.onclick = function () {
-      var sc = Storage.loadScore(m.id);
-      if (sc.innings[0].balls.length) sc.innings[0].balls.pop();
-      delete sc.innings[0].endedManually;
-      Storage.saveScore(sc, user().id); refreshAfterSave();
-    };
+    // The break's Undo button (id btn-undo) is wired by viewScoring's
+    // shared undo handler — Storage.undoLastBall reopens innings 1.
     var form = $('#inn2-form');
     if (form) form.onsubmit = function (e) {
       e.preventDefault();

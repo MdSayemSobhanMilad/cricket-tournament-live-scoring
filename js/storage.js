@@ -125,6 +125,79 @@
     return m;
   }
 
+  function ballCount(score) {
+    if (!score || !score.innings) return 0;
+    return score.innings.reduce(function (n, inn) { return n + ((inn.balls || []).length); }, 0);
+  }
+
+  /*
+   * undoLastBall(matchId, user, expectedUpdatedAt?) — unlimited undo while
+   * the match is live. Removes exactly one ball event per call, crossing
+   * innings boundaries (an emptied innings 2 is dropped and innings 1
+   * reopens) and all the way back to ball zero, where the match returns
+   * to 'upcoming' with toss/XI setup preserved. Derived state is always
+   * recomputed by replay, so undoing restores the exact prior state.
+   *
+   * Locked once the result is final: a completed match returns
+   * {ok:false, reason:'match-completed'} — Reset score is the correction
+   * path after completion. Only users who can score the match may undo.
+   * expectedUpdatedAt implements the multi-scorer conflict check: if the
+   * stored record changed since the caller loaded it, nothing is applied.
+   *
+   * Returns {ok:true, ballsRemaining, inningsReopened,
+   * matchResetToUpcoming, currentInnings} or {ok:false, reason} with
+   * reason 'match-not-found' | 'match-completed' | 'not-allowed' |
+   * 'conflict' | 'nothing-to-undo'.
+   */
+  function undoLastBall(matchId, user, expectedUpdatedAt) {
+    var match = getMatch(matchId);
+    if (!match) return { ok: false, reason: 'match-not-found' };
+    var score = loadScore(matchId);
+    if (match.status === 'completed' || (score && score.status === 'completed')) {
+      return { ok: false, reason: 'match-completed' };
+    }
+    var tournament = getTournament(match.tournamentId);
+    if (global.Permissions && !global.Permissions.can('match.score', { match: match, tournament: tournament }, user || null)) {
+      return { ok: false, reason: 'not-allowed' };
+    }
+    if (!score || !score.innings || !score.innings.length || match.status !== 'live') {
+      return { ok: false, reason: 'nothing-to-undo' };
+    }
+    if (expectedUpdatedAt && score.updatedAt !== expectedUpdatedAt) {
+      return { ok: false, reason: 'conflict', updatedBy: score.updatedBy, updatedAt: score.updatedAt };
+    }
+
+    var inningsReopened = false;
+    // Current innings has no balls but a previous innings exists (innings 2
+    // was started, then undone to zero): drop the empty innings and reopen
+    // the previous one; this same undo then removes its last ball.
+    if (score.currentInnings > 0 && !(score.innings[score.currentInnings].balls || []).length) {
+      score.innings.pop();
+      score.currentInnings = score.innings.length - 1;
+      inningsReopened = true;
+    }
+    var inn = score.innings[score.currentInnings];
+    var changed = inningsReopened;
+    if (inn.balls && inn.balls.length) { inn.balls.pop(); changed = true; }
+    if (inn.endedManually) { delete inn.endedManually; inningsReopened = true; changed = true; }
+    if (!changed) return { ok: false, reason: 'nothing-to-undo' };
+
+    var remaining = ballCount(score);
+    if (remaining === 0) {
+      // Back to ball zero: pre-start state. Setup (toss, XIs, batting
+      // first) lives on the match record and is preserved; the score
+      // record is removed so "start innings" begins cleanly.
+      localStorage.removeItem(scoreKey(matchId));
+      match.status = 'upcoming'; match.result = null; saveMatch(match);
+      return { ok: true, ballsRemaining: 0, inningsReopened: inningsReopened,
+        matchResetToUpcoming: true, currentInnings: 0 };
+    }
+    score.status = 'live';
+    saveScore(score, user ? user.id : undefined);
+    return { ok: true, ballsRemaining: remaining, inningsReopened: inningsReopened,
+      matchResetToUpcoming: false, currentInnings: score.currentInnings };
+  }
+
   function loadScore(matchId) { return read(scoreKey(matchId), null); }
   function saveScore(record, userId) {
     record.updatedAt = nowISO();
@@ -318,6 +391,7 @@
     getTournament: getTournament, getMatch: getMatch, saveTournament: saveTournament, saveMatch: saveMatch,
     deleteTournament: deleteTournament, deleteMatch: deleteMatch, resetScore: resetScore,
     loadScore: loadScore, saveScore: saveScore, newScoreRecord: newScoreRecord,
+    ballCount: ballCount, undoLastBall: undoLastBall,
     exportDataset: exportDataset, importDataset: importDataset, validateDataset: validateDataset,
     exportTournament: exportTournament, seedIfNeeded: seedIfNeeded, seedFresh: seedFresh,
     migrateToV2: migrateToV2, factoryReset: factoryReset, SEED_VERSION: SEED_VERSION,

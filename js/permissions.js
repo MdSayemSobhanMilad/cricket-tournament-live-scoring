@@ -17,7 +17,8 @@
  * match.edit (pre-live) –       –       –       ✓       ✓      ✓    (live/completed: admin only)
  * match.delete          –       –       –       ✓       ✓      ✓    (any status; confirm modal required)
  * score.reset           –       –       –       ✓       ✓      ✓    (clears score, match back to upcoming)
- * match.score           –       –       ✓       ✓       ✓      ✓    (scorer = tournament scorer OR match scorer list)
+ * match.score           –       –       ✓       ✓       ✓      ✓    (scorer = tournament scorer OR match scorer list;
+ *                                                                       includes unlimited Undo while live — locked once completed)
  * tournament.assign     –       –       –       ✓       ✓      ✓
  * match.assignScorer    –       –       –       ✓       ✓      ✓
  * tournament.export     –       –       –       ✓       ✓      ✓

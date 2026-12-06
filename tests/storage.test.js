@@ -1,6 +1,7 @@
 /*
  * tests/storage.test.js — Node tests for seed v2 (fresh start), the one-time
- * v1 → v2 demo-data migration, factory reset, and score reset.
+ * v1 → v2 demo-data migration, factory reset, score reset, and unlimited
+ * undo (live-only, cross-innings, locked after completion).
  * Run: node tests/storage.test.js   (exit code 0 = all pass)
  */
 'use strict';
@@ -21,6 +22,8 @@ global.localStorage = makeStorage();
 global.sessionStorage = makeStorage();
 
 const Settings = require('../js/settings.js'); // sets global.Settings (storage.js depends on it)
+const Scoring = require('../js/scoring.js');
+require('../js/permissions.js'); // sets global.Permissions (undo permission checks)
 const Storage = require('../js/storage.js');
 
 let passed = 0, failed = 0;
@@ -173,6 +176,217 @@ test('deleteTournament cascades to matches and scores', () => {
   eq(Storage.loadTournaments().length, 0, 'tournament gone');
   eq(Storage.loadMatches().length, 0, 'matches gone');
   eq(scoreKeys().length, 0, 'scores gone');
+});
+
+/* ---------------- Unlimited undo (live only, locked after completion) ---------------- */
+
+function undoSetup(settingsOver) {
+  resetStubs();
+  Storage.seedIfNeeded();
+  const admin = Storage.loadUsers()[0];
+  const mk = (id, username, displayName) => ({ id, username, displayName,
+    passwordHash: Storage.hashPassword('x'), role: 'user', active: true, createdAt: '2026-01-01T00:00:00.000Z' });
+  const scorer = mk('u_scorer', 'scorer', 'Scorer');
+  const plain = mk('u_plain', 'plain', 'Plain');
+  const viewer = mk('u_viewer', 'viewer', 'Viewer');
+  Storage.saveUsers([admin, scorer, plain, viewer]);
+  const players = ['a1', 'a2', 'a3', 'a4', 'a5'].map(id => ({ id, name: id.toUpperCase(), teamId: 'A', role: '' }))
+    .concat(['b1', 'b2', 'b3', 'b4', 'b5'].map(id => ({ id, name: id.toUpperCase(), teamId: 'B', role: '' })));
+  Storage.saveTournaments([{ id: 't1', name: 'Cup', format: 'Custom', visibility: 'public', status: 'ongoing',
+    ownerId: 'u_admin', settings: {}, teams: [{ id: 'A', name: 'Alpha' }, { id: 'B', name: 'Beta' }],
+    players, assignments: [{ userId: 'u_viewer', role: 'viewer' }], startDate: '', endDate: '',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }]);
+  Storage.saveMatches([{ id: 'm1', tournamentId: 't1', teamAId: 'A', teamBId: 'B', venue: '', date: '2026-01-02',
+    overs: null, status: 'live', toss: { winnerTeamId: 'A', decision: 'bat' },
+    playingXI: { A: ['a1', 'a2', 'a3', 'a4', 'a5'], B: ['b1', 'b2', 'b3', 'b4', 'b5'] },
+    battingFirstTeamId: 'A', scorers: ['u_scorer'], settings: {}, result: null,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }]);
+  const settings = Object.assign({}, Settings.DEFAULT_SETTINGS,
+    { oversPerInnings: 5, playersPerTeam: 5, squadSize: 5 }, settingsOver || {});
+  const score = Storage.newScoreRecord('m1');
+  score.innings = [{ battingTeamId: 'A', bowlingTeamId: 'B',
+    battingOrder: ['a1', 'a2', 'a3', 'a4', 'a5'], bowlingXI: ['b1', 'b2', 'b3', 'b4', 'b5'],
+    openingStrikerId: 'a1', openingNonStrikerId: 'a2', openingBowlerId: 'b5', target: null, balls: [] }];
+  score.currentInnings = 0; score.status = 'live';
+  Storage.saveScore(score, 'u_admin');
+  return { admin, scorer, plain, viewer, settings };
+}
+function cfgOf(inn, settings) {
+  return { battingTeamId: inn.battingTeamId, bowlingTeamId: inn.bowlingTeamId,
+    battingOrder: inn.battingOrder, bowlingXI: inn.bowlingXI,
+    openingStrikerId: inn.openingStrikerId, openingNonStrikerId: inn.openingNonStrikerId,
+    openingBowlerId: inn.openingBowlerId, settings, target: inn.target == null ? null : inn.target,
+    playerNames: {} };
+}
+function derive(score, settings, idx) {
+  const inn = score.innings[idx == null ? score.currentInnings : idx];
+  const st = Scoring.replay(cfgOf(inn, settings), inn.balls || []);
+  if (inn.endedManually) { st.inningsEnded = true; st.endReason = 'declared'; st.pendingBatterEnd = null; st.pendingBowler = false; }
+  const s = Scoring.summary(st);
+  return { runs: s.runs, wickets: s.wickets, legalBalls: s.legalBalls, overs: s.overs,
+    strikerId: st.strikerId, nonStrikerId: st.nonStrikerId, bowlerId: st.bowlerId,
+    inningsEnded: s.inningsEnded, freeHitNext: s.freeHitNext,
+    pendingBatterEnd: st.pendingBatterEnd, pendingBowler: st.pendingBowler, balls: (inn.balls || []).length };
+}
+// Score one ball the way app.js does: snapshot ids, apply, persist event.
+function scoreBall(settings, partial) {
+  partial = partial || {};
+  const score = Storage.loadScore('m1');
+  const inn = score.innings[score.currentInnings];
+  const st = Scoring.replay(cfgOf(inn, settings), inn.balls || []);
+  const b = { batRuns: partial.batRuns || 0, extraType: partial.extraType || null,
+    extraRuns: partial.extraRuns || 0, wicket: partial.wicket || null,
+    bowlerId: partial.nextBowler || st.bowlerId, strikerId: st.strikerId, nonStrikerId: st.nonStrikerId };
+  if (st.pendingBatterEnd === 'striker') b.strikerId = partial.incomingBatter;
+  if (st.pendingBatterEnd === 'nonstriker') b.nonStrikerId = partial.incomingBatter;
+  const r = Scoring.applyBall(st, JSON.parse(JSON.stringify(b)));
+  if (!r.ok) throw new Error('scoreBall failed: ' + r.error);
+  inn.balls.push(b);
+  Storage.saveScore(score, 'u_admin');
+  return derive(Storage.loadScore('m1'), settings);
+}
+function strikerNow(settings) { return derive(Storage.loadScore('m1'), settings).strikerId; }
+
+test('undo: repeated undo restores the exact prior state after every ball', () => {
+  const { admin, settings } = undoSetup();
+  const snaps = [derive(Storage.loadScore('m1'), settings)];
+  snaps.push(scoreBall(settings, { batRuns: 1 }));
+  snaps.push(scoreBall(settings, { extraType: 'wide', extraRuns: 1 }));
+  snaps.push(scoreBall(settings, { batRuns: 4 }));
+  snaps.push(scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: strikerNow(settings), outEnd: 'striker' } }));
+  snaps.push(scoreBall(settings, { batRuns: 2, incomingBatter: 'a3' }));
+  snaps.push(scoreBall(settings, { extraType: 'noball', batRuns: 1 })); // free hit next
+  snaps.push(scoreBall(settings, { batRuns: 0 }));                      // free-hit dot
+  snaps.push(scoreBall(settings, { batRuns: 1 }));                      // completes the over
+  snaps.push(scoreBall(settings, { batRuns: 3, nextBowler: 'b4' }));   // new over, new bowler
+  eq(Storage.ballCount(Storage.loadScore('m1')), 9, 'nine balls scored');
+  for (let k = snaps.length - 1; k >= 2; k--) {
+    const res = Storage.undoLastBall('m1', admin);
+    ok(res.ok, 'undo ok at depth ' + k + ' (' + (res.reason || '') + ')');
+    eq(res.ballsRemaining, k - 1, 'ballsRemaining at depth ' + k);
+    eq(res.matchResetToUpcoming, false, 'still live at depth ' + k);
+    eq(JSON.stringify(derive(Storage.loadScore('m1'), settings)), JSON.stringify(snaps[k - 1]),
+      'derived state after undo to ' + (k - 1) + ' balls matches snapshot');
+  }
+});
+
+test('undo: all the way to zero resets match to upcoming, setup preserved', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 4 });
+  scoreBall(settings, { batRuns: 1 });
+  scoreBall(settings, { extraType: 'wide', extraRuns: 0 });
+  let res = Storage.undoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 2, 'undo to 2');
+  res = Storage.undoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 1, 'undo to 1');
+  res = Storage.undoLastBall('m1', admin);
+  ok(res.ok, 'final undo ok');
+  eq(res.ballsRemaining, 0, 'zero balls');
+  eq(res.matchResetToUpcoming, true, 'reset to upcoming');
+  eq(Storage.loadScore('m1'), null, 'score record removed');
+  const m = Storage.getMatch('m1');
+  eq(m.status, 'upcoming', 'match upcoming again');
+  eq(m.result, null, 'no result');
+  eq(m.toss.winnerTeamId, 'A', 'toss preserved');
+  eq(JSON.stringify(m.playingXI.A), JSON.stringify(['a1', 'a2', 'a3', 'a4', 'a5']), 'playing XI preserved');
+  eq(m.battingFirstTeamId, 'A', 'batting-first preserved');
+  res = Storage.undoLastBall('m1', admin);
+  eq(res.ok, false, 'further undo refused');
+  eq(res.reason, 'nothing-to-undo', 'nothing-to-undo reason');
+});
+
+test('undo: crosses innings boundary — innings 2 empties, innings 1 reopens, down to zero', () => {
+  const { admin, settings } = undoSetup({ playersPerTeam: 3, squadSize: 3 }); // max 2 wickets
+  scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: 'a1', outEnd: 'striker' } });
+  scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: 'a3', outEnd: 'striker' }, incomingBatter: 'a3' });
+  eq(derive(Storage.loadScore('m1'), settings).inningsEnded, true, 'innings 1 all out');
+  // Undo at the innings break reopens innings 1.
+  let res = Storage.undoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 1, 'break undo removes last innings-1 ball');
+  eq(derive(Storage.loadScore('m1'), settings).inningsEnded, false, 'innings 1 live again');
+  eq(derive(Storage.loadScore('m1'), settings).wickets, 1, 'one wicket stands');
+  // End innings 1 again and start innings 2 (target 1).
+  scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: 'a3', outEnd: 'striker' }, incomingBatter: 'a3' });
+  const sc = Storage.loadScore('m1');
+  sc.innings.push({ battingTeamId: 'B', bowlingTeamId: 'A',
+    battingOrder: ['b1', 'b2', 'b3', 'b4', 'b5'], bowlingXI: ['a1', 'a2', 'a3', 'a4', 'a5'],
+    openingStrikerId: 'b1', openingNonStrikerId: 'b2', openingBowlerId: 'a5', target: 1, balls: [] });
+  sc.currentInnings = 1;
+  Storage.saveScore(sc, 'u_admin');
+  scoreBall(settings, { batRuns: 0 });
+  scoreBall(settings, { batRuns: 1 }); // winning run
+  eq(derive(Storage.loadScore('m1'), settings).inningsEnded, true, 'target reached');
+  res = Storage.undoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 3, 'undo winning ball (match not yet finalized)');
+  eq(derive(Storage.loadScore('m1'), settings).inningsEnded, false, 'innings 2 live again');
+  res = Storage.undoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 2, 'innings 2 emptied');
+  eq(Storage.loadScore('m1').innings.length, 2, 'innings 2 record still present at zero balls');
+  res = Storage.undoLastBall('m1', admin);
+  ok(res.ok, 'boundary undo ok');
+  eq(res.inningsReopened, true, 'innings 1 reopened');
+  eq(res.currentInnings, 0, 'back in innings 1');
+  eq(res.ballsRemaining, 1, 'innings-1 last ball removed');
+  eq(Storage.loadScore('m1').innings.length, 1, 'empty innings 2 dropped');
+  eq(derive(Storage.loadScore('m1'), settings).wickets, 1, 'innings 1 state restored');
+  res = Storage.undoLastBall('m1', admin);
+  ok(res.ok && res.matchResetToUpcoming === true, 'undo to zero resets match');
+  eq(Storage.getMatch('m1').status, 'upcoming', 'match upcoming');
+});
+
+test('undo: locked once the match is completed — state unchanged', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 4 });
+  scoreBall(settings, { batRuns: 1 });
+  const m = Storage.getMatch('m1');
+  m.status = 'completed'; m.result = { type: 'win', text: 'Alpha won' };
+  Storage.saveMatch(m);
+  const sc = Storage.loadScore('m1');
+  sc.status = 'completed';
+  Storage.saveScore(sc, 'u_admin');
+  const res = Storage.undoLastBall('m1', admin);
+  eq(res.ok, false, 'undo refused');
+  eq(res.reason, 'match-completed', 'match-completed reason');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 2, 'balls unchanged');
+  eq(Storage.getMatch('m1').status, 'completed', 'match still completed');
+  eq(Storage.getMatch('m1').result.text, 'Alpha won', 'result intact');
+});
+
+test('undo: permission + multi-scorer conflict guards', () => {
+  const { admin, scorer, plain, viewer, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 2 });
+  eq(Storage.undoLastBall('m1', plain).reason, 'not-allowed', 'plain user refused');
+  eq(Storage.undoLastBall('m1', viewer).reason, 'not-allowed', 'viewer refused');
+  eq(Storage.undoLastBall('m1', null).reason, 'not-allowed', 'logged-out refused');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 1, 'refusals changed nothing');
+  const cur = Storage.loadScore('m1');
+  eq(Storage.undoLastBall('m1', admin, 'stale-timestamp').reason, 'conflict', 'stale writer refused');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 1, 'conflict changed nothing');
+  const res = Storage.undoLastBall('m1', scorer, cur.updatedAt);
+  ok(res.ok, 'assigned scorer may undo');
+  eq(res.matchResetToUpcoming, true, 'scorer undo to zero resets match');
+});
+
+test('undo: manually ended innings reopens; manual end at zero balls resets to start', () => {
+  const env1 = undoSetup();
+  scoreBall(env1.settings, { batRuns: 1 });
+  scoreBall(env1.settings, { batRuns: 1 });
+  let sc = Storage.loadScore('m1');
+  sc.innings[0].endedManually = true;
+  Storage.saveScore(sc, 'u_admin');
+  eq(derive(Storage.loadScore('m1'), env1.settings).inningsEnded, true, 'manually ended');
+  let res = Storage.undoLastBall('m1', env1.admin);
+  ok(res.ok && res.inningsReopened === true, 'manual end reopened');
+  eq(res.ballsRemaining, 1, 'last ball removed');
+  eq(derive(Storage.loadScore('m1'), env1.settings).inningsEnded, false, 'innings live again');
+
+  const env2 = undoSetup();
+  sc = Storage.loadScore('m1');
+  sc.innings[0].endedManually = true;
+  Storage.saveScore(sc, 'u_admin');
+  res = Storage.undoLastBall('m1', env2.admin);
+  ok(res.ok && res.matchResetToUpcoming === true, 'undoing a zero-ball manual end resets to start');
+  eq(Storage.getMatch('m1').status, 'upcoming', 'match upcoming');
 });
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
