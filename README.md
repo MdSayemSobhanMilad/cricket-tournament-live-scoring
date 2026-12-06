@@ -147,6 +147,21 @@ activity-log entry:
    reload warning instead of overwriting. "Last updated by/at" is shown on
    scoring and public scorecards.
 
+## Scorecard PDF download
+
+Every match page (including the public scorecard) has a prominent
+**⬇ Download PDF scorecard** button. It generates a real PDF file in the
+browser and downloads it directly — no print dialog, no printer selection,
+and it works fully offline from `file://`. The PDF is built by a small
+hand-written generator (`js/pdf.js`, no libraries) using standard PDF
+fonts, so a few special characters in names (emoji, some symbols) may be
+simplified. It contains the match header, result and Man of the Match
+lines, full batting/bowling cards, extras, fall of wickets, did-not-bat
+players, and playing XIs, with page numbers in the footer. It works for
+live matches too (scorecard so far). A secondary **🖨 Print** button
+remains for anyone who prefers the browser's print dialog. Files are
+named like `scorecard-alpha-vs-beta-2026-12-16.pdf`.
+
 ## Tournament stats & Man of the Match
 
 Every tournament has a **Stats** tab (visible to anyone who can view the
@@ -242,11 +257,13 @@ js/storage.js               localStorage schema, seed data, export/import, undo/
 js/auth.js                  Login/logout, session, admin user management
 js/permissions.js           Central can(action, resource) + permission matrix
 js/scrollkeeper.js          Scroll preservation across re-renders (pure helper, Node-testable)
+js/pdf.js                   Hand-written PDF scorecard generator (pure, Node-testable)
 js/app.js                   Router, all views, scoring UI, toasts/modals
 tests/scoring.test.js       Node tests for the engine + points (run: node tests/scoring.test.js)
 tests/storage.test.js       Node tests for seed/migration/reset/undo/redo/bulk add (run: node tests/storage.test.js)
 tests/stats.test.js         Node tests for MoM points + tournament stats (run: node tests/stats.test.js)
 tests/scroll.test.js        Node tests for scroll preservation (run: node tests/scroll.test.js)
+tests/pdf.test.js           Node tests for the PDF generator (run: node tests/pdf.test.js)
 README.md                   This file
 ```
 
@@ -262,6 +279,7 @@ node tests/scoring.test.js
 node tests/storage.test.js
 node tests/stats.test.js
 node tests/scroll.test.js
+node tests/pdf.test.js
 ```
 
 Stats tests cover the Man of the Match points arithmetic (milestones,
@@ -271,7 +289,11 @@ not-outs, HS*, BBI, Orange/Purple Cap leaders). Storage tests additionally
 cover the undo/redo round-trip across innings boundaries, redo divergence
 and completion locks, bulk-add parsing and squad limits, and wicket-keeper
 bowling eligibility. Scroll tests cover the save/restore helper that keeps
-the scorer's place across re-renders.
+the scorer's place across re-renders. PDF tests verify the generated
+file structure (header/EOF, xref offsets pointing at each object),
+scorecard content and footers, multi-page pagination, WinAnsi
+sanitization of emoji/symbols/parentheses, model assembly lines
+(extras/total/status), and filename generation.
 
 Scoring tests cover legal-ball counting (wides/no-balls), strike rotation,
 run-out replacement end, free-hit restrictions, bowler consecutive/max-overs

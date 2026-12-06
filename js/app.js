@@ -14,7 +14,7 @@
   'use strict';
   var Storage = window.Storage, Auth = window.Auth, Permissions = window.Permissions,
       Settings = window.Settings, Scoring = window.Scoring, Points = window.Points,
-      Stats = window.Stats, ScrollKeeper = window.ScrollKeeper;
+      Stats = window.Stats, ScrollKeeper = window.ScrollKeeper, Pdf = window.Pdf;
   var can = Permissions.can;
 
   /* ---------- small helpers ---------- */
@@ -151,6 +151,65 @@
     a.href = URL.createObjectURL(blob); a.download = filename;
     document.body.appendChild(a); a.click();
     setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
+  }
+
+  /* ---------- PDF scorecard download ---------- */
+  // Builds the plain model pdf.js renders, from the current derived
+  // scorecard state (replayed innings), then downloads the generated
+  // PDF directly — no print dialog. Works live and completed, for
+  // every viewer (read-only action, like Print was).
+  function buildScorecardPdfModel(t, m) {
+    var score = Storage.loadScore(m.id);
+    var innings = [];
+    if (score && score.innings) {
+      score.innings.forEach(function (inn) {
+        var state = replayInnings(t, m, inn);
+        var batCard = Scoring.battingCard(state);
+        var didNotBat = (inn.battingOrder || []).filter(function (pid) {
+          return !batCard.some(function (b) { return b.playerId === pid; });
+        }).map(function (pid) { return playerName(t, pid); });
+        innings.push({ battingTeamName: teamName(t, inn.battingTeamId),
+          summary: Scoring.summary(state), battingCard: batCard,
+          bowlingCard: Scoring.bowlingCard(state), didNotBat: didNotBat });
+      });
+    }
+    var mom = null;
+    if (m.result && m.result.mom) {
+      var pl = (t.players || []).filter(function (p) { return p.id === m.result.mom.playerId; })[0];
+      mom = { name: playerName(t, m.result.mom.playerId),
+        teamName: pl ? teamName(t, pl.teamId) : null,
+        points: m.result.mom.points, auto: m.result.mom.auto };
+    }
+    var xis = null;
+    if (m.teamAId && m.teamBId && m.playingXI && (m.playingXI[m.teamAId] || m.playingXI[m.teamBId])) {
+      xis = [m.teamAId, m.teamBId].map(function (tid) {
+        return { teamName: teamName(t, tid),
+          players: (m.playingXI[tid] || []).map(function (pid) { return playerName(t, pid); }) };
+      });
+    }
+    return Pdf.assembleScorecardModel({
+      tournamentName: t.name, matchTitle: matchTitle(t, m),
+      teamAName: teamName(t, m.teamAId), teamBName: teamName(t, m.teamBId),
+      venue: m.venue || '', date: m.date || '', status: m.status,
+      resultText: m.result ? m.result.text : null, mom: mom,
+      innings: innings, playingXIs: xis, playerNames: playerNamesMap(t),
+      generatedAt: new Date()
+    });
+  }
+  function downloadScorecardPdf(t, m) {
+    try {
+      if (!Pdf) throw new Error('PDF module unavailable');
+      var model = buildScorecardPdfModel(t, Storage.getMatch(m.id) || m);
+      var bytes = Pdf.buildScorecardPdf(model);
+      var blob = new Blob([bytes], { type: 'application/pdf' });
+      var a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = Pdf.scorecardFilename(model);
+      document.body.appendChild(a); a.click();
+      setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 400);
+      toast('PDF scorecard downloaded.');
+    } catch (e) {
+      toast('Could not generate PDF — try Print instead.', 'error');
+    }
   }
 
   /* ---------- scoring state helpers ---------- */
@@ -1449,7 +1508,8 @@
       (can('match.edit', { match: m, tournament: t }) ? '<a class="btn" href="#/match/' + m.id + '/edit">Edit match</a>' : '') +
       (can('score.reset', { match: m, tournament: t }) && score ? '<button class="btn" id="btn-reset-score">Reset score</button>' : '') +
       (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-danger" id="btn-delete-match">Delete match</button>' : '') +
-      '<button class="btn" id="btn-print">🖨 Print scorecard</button></div>';
+      '<button class="btn btn-primary" type="button" id="btn-pdf">⬇ Download PDF scorecard</button>' +
+      '<button class="btn" type="button" id="btn-print">🖨 Print</button></div>';
     if (m.result) html += '<div class="result-banner">🏆 ' + esc(m.result.text) + '</div>';
     html += momCardHTML(t, m);
     if (m.status === 'completed' && can('match.score', { match: m, tournament: t })) {
@@ -1477,6 +1537,7 @@
     }
     html += scorersPanelHTML(t, m);
     app.innerHTML = html;
+    $('#btn-pdf').onclick = function () { downloadScorecardPdf(t, m); };
     $('#btn-print').onclick = function () { window.print(); };
     var brs = $('#btn-reset-score');
     if (brs) brs.onclick = function () { resetScoreFlow(t, Storage.getMatch(m.id)); };
