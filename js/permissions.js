@@ -18,7 +18,8 @@
  * match.delete          –       –       –       ✓       ✓      ✓    (any status; confirm modal required)
  * score.reset           –       –       –       ✓       ✓      ✓    (clears score, match back to upcoming)
  * match.score           –       –       ✓       ✓       ✓      ✓    (scorer = tournament scorer OR match scorer list;
- *                                                                       includes unlimited Undo while live — locked once completed)
+ *                                                                       includes unlimited Undo/Redo while live — locked once completed)
+ * match.award           –       –       –       ✓       ✓      ✓    (override Man of the Match on a completed match)
  * tournament.assign     –       –       –       ✓       ✓      ✓
  * match.assignScorer    –       –       –       ✓       ✓      ✓
  * tournament.export     –       –       –       ✓       ✓      ✓
@@ -99,6 +100,9 @@
         return organizer;
       case 'score.reset':
         // Clear a match's score and send it back to 'upcoming' (toss/XI kept).
+        return organizer;
+      case 'match.award':
+        // Override the auto-computed Man of the Match on a completed match.
         return organizer;
       case 'match.score':
         if (!match) return false;

@@ -130,6 +130,11 @@
     return b ? b.legalBalls / 6 : 0;
   }
 
+  // Bowler eligibility. A player's role (Batter / Bowler / All-rounder /
+  // Wicket-keeper) is a descriptive label only and is NEVER consulted
+  // here: any player in the playing XI may bowl, including the
+  // wicket-keeper. Only two rules restrict eligibility — a bowler may
+  // not bowl consecutive overs, and the max-overs-per-bowler limit.
   function getEligibleBowlers(state, bowlingXI) {
     var max = maxOversForBowler(state.settings, state.settings.oversPerInnings);
     return (bowlingXI || state.config.bowlingXI || []).map(function (id) {

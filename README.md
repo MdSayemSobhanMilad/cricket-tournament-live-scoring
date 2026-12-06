@@ -61,7 +61,8 @@ Every button is gated by the central `can(action, resource)` helper in
 | Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓ |
 | Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ |
 | Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
-| Score matches (incl. unlimited undo while live) | – | – | ✓ | ✓ | ✓ | ✓ |
+| Score matches (incl. unlimited undo/redo while live) | – | – | ✓ | ✓ | ✓ | ✓ |
+| Override Man of the Match | – | – | – | ✓ | ✓ | ✓ |
 | Assign co-organizers/scorers/viewers | – | – | – | ✓ | ✓ | ✓ |
 | Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ |
 | Delete tournament | – | – | – | – | ✓ | ✓ |
@@ -73,7 +74,7 @@ assignment or approval needed. Assignments matter only for working on
 *someone else's* tournament. Assignments pick only from existing
 (admin-created) users. Private tournaments are visible only to the owner,
 assignees, and admins. Matches lock once live (admins can still edit;
-scoring corrections use Undo while live — undo locks once the result is
+scoring corrections use Undo/Redo while live — both lock once the result is
 final, after which Reset score is the correction path).
 
 ## Deleting & resetting
@@ -93,7 +94,7 @@ activity-log entry:
   scoring page. Clears the ball-by-ball record and returns the match to
   *upcoming* (toss and playing XIs are kept; any result is discarded), so
   you can re-score from scratch. This is the only correction path after a
-  match is completed, since Undo locks once the result is final.
+  match is completed, since Undo/Redo lock once the result is final.
 - **Factory reset** (admin only) — Admin → **Data** → Danger zone. Type
   `RESET` to confirm: every user, tournament, match, and score in this
   browser is erased and the app reseeds fresh with only the default admin
@@ -102,7 +103,12 @@ activity-log entry:
 ## Scoring a match (end-to-end)
 
 1. Create/open a tournament → **Teams & Players**: add teams and players
-   (squad-size limit enforced).
+   (squad-size limit enforced). Players can be added one by one (with a
+   role) or **in bulk**: paste names separated by commas and/or new lines
+   into "Add multiple players", pick the team, and add — duplicates are
+   skipped and anything past the squad limit is reported back, not added.
+   Bulk-added players are set as **All-rounder**; edit individual roles
+   afterwards.
 2. **Fixtures**: generate round-robin (circle method) or a knockout bracket,
    or add matches manually.
 3. Match → **Setup**: record the toss, pick playing XIs (players-per-team
@@ -118,10 +124,19 @@ activity-log entry:
    it can go all the way back to the start of the match, crossing innings
    boundaries (undoing past innings 2's first ball reopens innings 1) and
    resetting the match to *upcoming* with setup kept at ball zero. The
-   button shows how many balls are currently scored. Undo **locks once
-   the result is final** (match completed) — after that, corrections need
-   **Reset score** (admin/owner/co-organizer) and a re-score. Every ball
-   is saved immediately — refresh mid-match and you resume exactly.
+   button shows how many balls are currently scored. **Redo** sits beside
+   it and restores undone balls the same way (across innings boundaries
+   and from a zero-ball reset, restarting the match live); scoring a new
+   ball — or manually starting an innings — clears the redo stack, since
+   the match has diverged from the undone timeline. Undo and redo both
+   **lock once the result is final** (match completed) — after that,
+   corrections need **Reset score** (admin/owner/co-organizer) and a
+   re-score. Any player in the XI can bowl, **including the
+   wicket-keeper** — roles are descriptive labels only; the only bowling
+   restrictions are the consecutive-overs and max-overs rules. Every ball
+   is saved immediately — refresh mid-match and you resume exactly. The
+   scoring page keeps your place: ball entry, undo/redo, and live
+   refreshes never scroll the view away from the pad.
 5. Innings end automatically (overs / all-out / target). At the break, set
    the chasing batting order and start innings 2. On completion the result
    (win by runs/wickets, tie, or no-result) is computed and the points table
@@ -131,6 +146,39 @@ activity-log entry:
    another tab/user scored since you loaded, your next ball triggers a
    reload warning instead of overwriting. "Last updated by/at" is shown on
    scoring and public scorecards.
+
+## Tournament stats & Man of the Match
+
+Every tournament has a **Stats** tab (visible to anyone who can view the
+tournament), computed from **completed matches only**:
+
+- **Orange Cap** — most runs (ties: fewer innings, then higher strike rate).
+- **Purple Cap** — most wickets (ties: better average, then better economy).
+- Batting table (Mat, Inns, NO, Runs, HS, Ave, BF, SR, 100s, 50s, 4s, 6s),
+  bowling table (Mat, Inns, Overs, Mdns, Runs, Wkts, BBI, Ave, Econ, SR),
+  fielding leaders, and the list of Man of the Match awards. Before the
+  first completed match the tab shows an empty state.
+
+**Man of the Match** is computed automatically when a match finishes and
+shown on the match page and public scorecard with a points breakdown and
+the top-3 impact table. Points (see `js/stats.js`):
+
+- **Batting:** 1 per run; +1 per four; +2 per six; +10 at 50 runs and +15
+  more at 100; strike-rate bonus with at least 10 balls faced (SR ≥ 150 →
+  +10, SR ≥ 200 → +20, highest tier only); +5 for finishing not out.
+- **Bowling:** 25 per wicket; haul bonus (3 wickets → +10, 5 → +20,
+  highest tier only); +5 per maiden; economy bonus with at least 2 overs
+  bowled (econ ≤ 6 → +10, econ ≤ 4 → +20, highest tier only).
+- **Fielding:** +10 per catch, stumping, or run-out credited to the fielder.
+- **Winning-team bonus:** +10 to every player on the winning team (none
+  for a tie or no-result).
+
+Highest total wins; ties break by winning team, then more wickets, more
+runs, fewer balls faced, then earlier batting order. A no-result with no
+play has no MoM. Admins, the owner, and co-organizers can **override**
+the award from a dropdown of playing-XI players on the match page (the
+computed points stay visible as reference; the override is logged).
+Resetting and re-completing a match recomputes the award.
 
 ## Settings inheritance
 
@@ -173,6 +221,7 @@ matches between the tied teams).
 | `cricket_tournaments` | `[{id, name, format, visibility, status:'draft'\|'ongoing'\|'completed'\|'archived', ownerId, settings:{overrides}, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId, role}], startDate, endDate, createdAt, updatedAt}]` |
 | `cricket_matches` | `[{id, tournamentId, teamAId, teamBId (null = TBD), label, venue, date, overs, status:'upcoming'\|'live'\|'completed', toss:{winnerTeamId, decision}, playingXI:{teamId:[playerIds]}, battingFirstTeamId, scorers:[userIds], settings:{overrides}, result, createdAt, updatedAt}]` |
 | `cricket_scores_<matchId>` | `{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[ballEvent…]}], currentInnings, status, updatedAt, updatedBy}` — derived state is recomputed by replaying `balls` through the engine |
+| `cricket_redo_<matchId>` | Undo/redo stack for a live match: undone balls with innings context (cleared when a new ball is scored, an innings is started manually, the match completes, or the score is reset/deleted) |
 | `cricket_settings` | Global defaults object (see `js/settings.js`) |
 | `cricket_activity_log` | `[{id, at, userId, action, details}]` (latest 1000) |
 | `cricket_meta` | `{seedVersion, seededAt?, migratedAt?}` — seed generation marker (v2 = fresh start; drives the one-time demo-data cleanup on upgrade) |
@@ -188,16 +237,20 @@ css/styles.css              Mobile-first styles + print scorecard styles
 js/scoring.js               Pure scoring engine (no DOM; Node-testable via UMD)
 js/points.js                Points table + NRR (pure, Node-testable)
 js/settings.js              Settings inheritance Global → Tournament → Match
-js/storage.js               localStorage schema, seed data, export/import
+js/stats.js                 Man of the Match impact points + tournament stats (pure, Node-testable)
+js/storage.js               localStorage schema, seed data, export/import, undo/redo, bulk add
 js/auth.js                  Login/logout, session, admin user management
 js/permissions.js           Central can(action, resource) + permission matrix
+js/scrollkeeper.js          Scroll preservation across re-renders (pure helper, Node-testable)
 js/app.js                   Router, all views, scoring UI, toasts/modals
 tests/scoring.test.js       Node tests for the engine + points (run: node tests/scoring.test.js)
-tests/storage.test.js       Node tests for seed/migration/reset (run: node tests/storage.test.js)
+tests/storage.test.js       Node tests for seed/migration/reset/undo/redo/bulk add (run: node tests/storage.test.js)
+tests/stats.test.js         Node tests for MoM points + tournament stats (run: node tests/stats.test.js)
+tests/scroll.test.js        Node tests for scroll preservation (run: node tests/scroll.test.js)
 README.md                   This file
 ```
 
-Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|points|teams|settings|assignments` ·
+Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|points|stats|teams|settings|assignments` ·
 `#/match/:id` public scorecard · `#/match/:id/score` scoring · `#/match/:id/setup` ·
 `#/login` · `#/dashboard` · `#/tournament/new` · `#/match/new?tournament=ID` ·
 `#/admin/users|settings|activity|data`.
@@ -207,7 +260,18 @@ Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|
 ```
 node tests/scoring.test.js
 node tests/storage.test.js
+node tests/stats.test.js
+node tests/scroll.test.js
 ```
+
+Stats tests cover the Man of the Match points arithmetic (milestones,
+strike-rate and economy tiers, hauls, fielding, winning bonus), MoM
+selection and tie-breaks, and tournament aggregates (averages with
+not-outs, HS*, BBI, Orange/Purple Cap leaders). Storage tests additionally
+cover the undo/redo round-trip across innings boundaries, redo divergence
+and completion locks, bulk-add parsing and squad limits, and wicket-keeper
+bowling eligibility. Scroll tests cover the save/restore helper that keeps
+the scorer's place across re-renders.
 
 Scoring tests cover legal-ball counting (wides/no-balls), strike rotation,
 run-out replacement end, free-hit restrictions, bowler consecutive/max-overs

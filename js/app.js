@@ -13,7 +13,8 @@
 (function () {
   'use strict';
   var Storage = window.Storage, Auth = window.Auth, Permissions = window.Permissions,
-      Settings = window.Settings, Scoring = window.Scoring, Points = window.Points;
+      Settings = window.Settings, Scoring = window.Scoring, Points = window.Points,
+      Stats = window.Stats, ScrollKeeper = window.ScrollKeeper;
   var can = Permissions.can;
 
   /* ---------- small helpers ---------- */
@@ -52,7 +53,17 @@
     if (m.teamAId && m.teamBId) return teamName(t, m.teamAId) + ' vs ' + teamName(t, m.teamBId);
     return m.label || 'TBD vs TBD';
   }
+  function playerRole(t, playerId) {
+    var p = (t.players || []).filter(function (x) { return x.id === playerId; })[0];
+    return p ? (p.role || '') : '';
+  }
+  function teamNamesMap(t) {
+    var map = {}; (t.teams || []).forEach(function (x) { map[x.id] = x.name; }); return map;
+  }
   function effSettings(t, m) { return Settings.effective(Storage.loadSettings(), t, m || null); }
+  function statsCtx(t, m) {
+    return { settings: effSettings(t, m), playerNames: playerNamesMap(t), teamNames: teamNamesMap(t) };
+  }
   function resolved(t, m) { return Settings.resolveSettings(Storage.loadSettings(), t, m || null); }
   function matchesOf(tournamentId) {
     return Storage.loadMatches().filter(function (m) { return m.tournamentId === tournamentId; })
@@ -97,7 +108,7 @@
     input.addEventListener('input', function () { okBtn.disabled = input.value.trim() !== expected; });
     $('#tc-cancel').onclick = closeModal;
     okBtn.onclick = function () { if (input.value.trim() !== expected) return; closeModal(); onOk(); };
-    input.focus();
+    try { input.focus({ preventScroll: true }); } catch (e) { input.focus(); }
   }
 
   /* ---------- destructive-action flows (shared by every delete/reset button) ---------- */
@@ -181,12 +192,100 @@
       result = { type: 'nr', winnerTeamId: null, text: 'No result' };
     }
     result.innings = sums;
-    m.result = result; m.status = 'completed';
+    m.result = result;
+    attachMoM(t, m, score, result);
+    m.status = 'completed';
+    Storage.clearRedo(m.id);
     Storage.saveMatch(m);
     score.status = 'completed';
     Storage.saveScore(score, user() && user().id);
     Storage.logActivity(user() && user().id, 'match.complete', matchTitle(t, m) + ' — ' + result.text);
     return result;
+  }
+
+  // Compute Man of the Match from the impact-points formula (stats.js)
+  // and store it on the result. m.result must already be set so the
+  // winning-team bonus can apply. No balls bowled -> no MoM (null).
+  function attachMoM(t, m, score, result) {
+    var impact = Stats.computeMatchImpact(m, score, statsCtx(t, m));
+    if (impact.mom) {
+      result.mom = { playerId: impact.mom.playerId, points: impact.mom.points,
+        breakdown: impact.mom.breakdown, auto: true };
+    }
+    return impact;
+  }
+
+  function momCardHTML(t, m) {
+    if (!m.result || !m.result.mom) return '';
+    var mom = m.result.mom;
+    var score = Storage.loadScore(m.id);
+    var impact = score ? Stats.computeMatchImpact(m, score, statsCtx(t, m)) : null;
+    var entry = impact ? impact.ranked.filter(function (r) { return r.playerId === mom.playerId; })[0] : null;
+    var pts = entry ? entry.total : mom.points;
+    var detail = entry ? entry.detail : ((mom.breakdown && mom.breakdown.detail) || []);
+    var teamId = entry ? entry.teamId : null;
+    var html = '<div class="card"><h2>🏆 Man of the Match</h2>' +
+      '<p><strong>' + esc(playerName(t, mom.playerId)) + '</strong>' +
+      (teamId ? ' (' + esc(teamName(t, teamId)) + ')' : '') + ' — ' + pts + ' pts ' +
+      '<span class="badge">' + (mom.auto === false ? 'organizer pick' : 'auto pick') + '</span></p>' +
+      (detail.length ? '<p class="small">' + detail.map(esc).join(' · ') + '</p>' : '');
+    if (impact && impact.ranked.length) {
+      html += '<h3>Top impact</h3><div class="table-wrap"><table><thead><tr><th>Player</th><th>Team</th>' +
+        '<th class="num">Bat</th><th class="num">Bowl</th><th class="num">Field</th><th class="num">Bonus</th><th class="num">Total</th></tr></thead><tbody>' +
+        impact.ranked.slice(0, 3).map(function (r) {
+          return '<tr' + (r.playerId === mom.playerId ? ' class="striker-row"' : '') + '><td>' + esc(r.name) + '</td>' +
+            '<td>' + esc(r.teamName || '—') + '</td><td class="num">' + r.batting + '</td><td class="num">' + r.bowling + '</td>' +
+            '<td class="num">' + r.fielding + '</td><td class="num">' + r.bonus + '</td><td class="num"><strong>' + r.total + '</strong></td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    if (can('match.award', { match: m, tournament: t })) {
+      var xiPlayers = [];
+      [m.teamAId, m.teamBId].forEach(function (tid) {
+        ((m.playingXI || {})[tid] || []).forEach(function (pid) { xiPlayers.push(pid); });
+      });
+      if (xiPlayers.length) {
+        html += '<div class="no-print" style="margin-top:.8rem"><label for="mom-override">Override Man of the Match</label>' +
+          '<div class="row"><select id="mom-override" style="width:auto;flex:1">' +
+          xiPlayers.map(function (pid) {
+            return '<option value="' + pid + '"' + (pid === mom.playerId ? ' selected' : '') + '>' + esc(playerName(t, pid)) + '</option>';
+          }).join('') + '</select>' +
+          '<button class="btn btn-sm btn-primary" type="button" id="btn-mom-set">Set MoM</button>' +
+          (mom.auto === false ? '<button class="btn btn-sm" type="button" id="btn-mom-auto">Restore auto pick</button>' : '') +
+          '</div><p class="small muted">Points shown are the computed impact points; overriding changes the award recipient only.</p></div>';
+      }
+    }
+    return html + '</div>';
+  }
+
+  function wireMoMCard(t, m) {
+    var setBtn = $('#btn-mom-set');
+    if (setBtn) setBtn.onclick = function () {
+      if (!can('match.award', { match: m, tournament: t })) return toast('Not allowed.', 'error');
+      var pid = $('#mom-override').value;
+      var m2 = Storage.getMatch(m.id);
+      var score = Storage.loadScore(m.id);
+      var impact = score ? Stats.computeMatchImpact(m2, score, statsCtx(t, m2)) : null;
+      var e = impact ? impact.ranked.filter(function (r) { return r.playerId === pid; })[0] : null;
+      m2.result.mom = { playerId: pid, points: e ? e.total : 0,
+        breakdown: e ? e.breakdown : { batting: 0, bowling: 0, fielding: 0, bonus: 0, total: 0, detail: [] },
+        auto: false };
+      Storage.saveMatch(m2);
+      Storage.logActivity(user().id, 'match.momOverride', matchTitle(t, m2) + ' · MoM -> ' + playerName(t, pid));
+      toast('Man of the Match updated.'); render();
+    };
+    var autoBtn = $('#btn-mom-auto');
+    if (autoBtn) autoBtn.onclick = function () {
+      if (!can('match.award', { match: m, tournament: t })) return toast('Not allowed.', 'error');
+      var m2 = Storage.getMatch(m.id);
+      var score = Storage.loadScore(m.id);
+      var impact = score ? Stats.computeMatchImpact(m2, score, statsCtx(t, m2)) : null;
+      if (!impact || !impact.mom) return toast('No computed MoM available.', 'error');
+      m2.result.mom = { playerId: impact.mom.playerId, points: impact.mom.points,
+        breakdown: impact.mom.breakdown, auto: true };
+      Storage.saveMatch(m2);
+      Storage.logActivity(user().id, 'match.momOverride', matchTitle(t, m2) + ' · MoM restored to auto pick');
+      toast('Auto MoM restored.'); render();
+    };
   }
 
   /* ---------- router ---------- */
@@ -229,6 +328,12 @@
     if (lo) lo.onclick = function () { Auth.logout(); toast('Logged out.'); render(); };
   }
 
+  // Scroll preservation: re-rendering the SAME view (ball entry, undo,
+  // redo, live polling/storage refreshes) keeps the viewport exactly
+  // where it is; navigating to a different route starts at the top.
+  var scrollKeeper = ScrollKeeper.create(window);
+  var lastRouteKey = null;
+
   function render() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
     Storage.seedIfNeeded();
@@ -237,8 +342,10 @@
     currentRoute = route;
     var seg = route.segments;
     var app = $('#app');
-    window.scrollTo(0, 0);
-    try {
+    var key = ScrollKeeper.routeKey(seg, route.query.tab || '');
+    var preserve = ScrollKeeper.shouldPreserve(lastRouteKey, key);
+    var savedY = preserve ? scrollKeeper.capture() : 0;
+    function dispatch() {
       if (seg.length === 0) return viewHome(app);
       if (seg[0] === 'tournaments') return viewTournaments(app);
       if (seg[0] === 'tournament' && seg[1] === 'new') return viewTournamentForm(app, null);
@@ -256,9 +363,15 @@
       if (seg[0] === 'admin' && seg[1] === 'activity') return viewAdminActivity(app);
       if (seg[0] === 'admin' && seg[1] === 'data') return viewAdminData(app);
       app.innerHTML = '<div class="empty"><h2>Page not found</h2><p><a href="#/">Go home</a></p></div>';
+    }
+    try {
+      dispatch();
     } catch (err) {
       app.innerHTML = '<div class="empty"><h2>Something went wrong</h2><p>' + esc(err.message) + '</p><p><a href="#/">Go home</a></p></div>';
     }
+    lastRouteKey = key;
+    if (preserve) scrollKeeper.restore(savedY);
+    else window.scrollTo(0, 0);
   }
 
   /* ---------- shared components ---------- */
@@ -272,6 +385,9 @@
         ' ' + s.runs + '/' + s.wickets + ' <span class="muted">(' + s.overs + ' ov)</span></div>';
     }
     var resultLine = m.result ? '<div class="small" style="font-weight:700;color:var(--brand-dark)">' + esc(m.result.text) + '</div>' : '';
+    if (m.result && m.result.mom) {
+      resultLine += '<div class="small muted">🏆 MoM: ' + esc(playerName(t, m.result.mom.playerId)) + ' (' + m.result.mom.points + ' pts)</div>';
+    }
     return '<div class="card"><div class="row spread"><strong><a href="#/match/' + m.id + '">' + esc(matchTitle(t, m)) + '</a></strong>' +
       (m.status === 'live' ? '<span class="badge badge-live">● LIVE</span>' : statusBadge(m.status)) + '</div>' +
       '<div class="small muted">' + esc(t.name) + (m.label && m.teamAId ? ' · ' + esc(m.label) : '') +
@@ -349,6 +465,7 @@
     // Live home refresh: re-render if any live score changes
     var snapshot = JSON.stringify(live.map(function (m) { var s = Storage.loadScore(m.id); return s ? s.updatedAt : ''; }));
     pollTimer = setInterval(function () {
+      if ($('#modal-backdrop')) return; // never refresh under an open modal
       var now = JSON.stringify(Storage.loadMatches().filter(function (m) { return m.status === 'live'; })
         .map(function (m) { var s = Storage.loadScore(m.id); return s ? s.updatedAt : ''; }));
       if (now !== snapshot) render();
@@ -376,7 +493,7 @@
     var matches = matchesOf(t.id);
     var settings = effSettings(t, null);
     var tabs = [['overview', 'Overview'], ['fixtures', 'Fixtures'], ['points', 'Points Table'],
-      ['teams', 'Teams & Players'], ['settings', 'Settings'], ['assignments', 'Assignments']];
+      ['stats', 'Stats'], ['teams', 'Teams & Players'], ['settings', 'Settings'], ['assignments', 'Assignments']];
     var html = '<div class="row spread"><h1>' + esc(t.name) + '</h1>' + statusBadge(t.status) + '</div>' +
       '<p class="muted small">' + esc(t.format) + ' · ' + settings.oversPerInnings + ' overs · squad ' + settings.squadSize +
       ' · ' + ballTypeIcon(settings.ballType) + ' ' + esc(settings.ballType) + ' ball · ' + esc(t.visibility) +
@@ -388,6 +505,7 @@
     var body = $('#tab-body');
     if (tab === 'fixtures') return tabFixtures(body, t, matches);
     if (tab === 'points') { body.innerHTML = '<div class="card"><h2>Points table</h2>' + pointsTableHTML(t) + '</div>'; return; }
+    if (tab === 'stats') return tabStats(body, t);
     if (tab === 'teams') return tabTeams(body, t);
     if (tab === 'settings') return tabTournamentSettings(body, t);
     if (tab === 'assignments') return tabAssignments(body, t);
@@ -450,6 +568,72 @@
       Storage.logActivity(user().id, 'tournament.clone', 'Cloned ' + t.name + ' -> ' + nt.name);
       closeModal(); toast('Tournament cloned.'); navigate('#/tournament/' + nt.id);
     };
+  }
+
+  function tabStats(body, t) {
+    var matches = matchesOf(t.id);
+    var scores = {};
+    matches.forEach(function (m) { var s = Storage.loadScore(m.id); if (s) scores[m.id] = s; });
+    var stats = Stats.computeTournamentStats(t, matches, scores, { globalSettings: Storage.loadSettings() });
+    var html = '<h2>Stats</h2>';
+    if (!stats.completedMatches) {
+      body.innerHTML = html + '<div class="empty">Stats appear after the first completed match.</div>';
+      return;
+    }
+    function num(v, digits) { return v == null ? '—' : Number(v).toFixed(digits == null ? 2 : digits); }
+    var mr = stats.leaders.mostRuns, mw = stats.leaders.mostWickets;
+    html += '<div class="grid grid-2">' +
+      '<div class="card"><h3>🟠 Orange Cap — most runs</h3>' +
+      (mr ? '<p><strong>' + esc(mr.name) + '</strong> (' + esc(mr.teamName || '—') + ') — ' + mr.runs + ' runs in ' + mr.inns + ' innings</p>'
+          : '<p class="muted">No runs scored yet.</p>') + '</div>' +
+      '<div class="card"><h3>🟣 Purple Cap — most wickets</h3>' +
+      (mw ? '<p><strong>' + esc(mw.name) + '</strong> (' + esc(mw.teamName || '—') + ') — ' + mw.wkts + ' wickets in ' + mw.inns + ' innings</p>'
+          : '<p class="muted">No wickets taken yet.</p>') + '</div></div>';
+
+    html += '<div class="card"><h3>Batting</h3>';
+    if (!stats.batting.length) html += '<div class="empty">No batting yet.</div>';
+    else {
+      html += '<div class="table-wrap"><table><thead><tr><th>Player</th><th>Team</th><th class="num">Mat</th><th class="num">Inns</th><th class="num">NO</th><th class="num">Runs</th><th class="num">HS</th><th class="num">Ave</th><th class="num">BF</th><th class="num">SR</th><th class="num">100s</th><th class="num">50s</th><th class="num">4s</th><th class="num">6s</th></tr></thead><tbody>' +
+        stats.batting.map(function (r) {
+          return '<tr><td>' + esc(r.name) + (mr && r.playerId === mr.playerId ? ' 🟠' : '') + '</td><td>' + esc(r.teamName || '—') + '</td>' +
+            '<td class="num">' + r.mat + '</td><td class="num">' + r.inns + '</td><td class="num">' + r.no + '</td>' +
+            '<td class="num"><strong>' + r.runs + '</strong></td><td class="num">' + r.hs + (r.hsNotOut ? '*' : '') + '</td>' +
+            '<td class="num">' + num(r.ave) + '</td><td class="num">' + r.bf + '</td><td class="num">' + num(r.sr, 1) + '</td>' +
+            '<td class="num">' + r.hundreds + '</td><td class="num">' + r.fifties + '</td><td class="num">' + r.fours + '</td><td class="num">' + r.sixes + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    html += '</div><div class="card"><h3>Bowling</h3>';
+    if (!stats.bowling.length) html += '<div class="empty">No bowling yet.</div>';
+    else {
+      html += '<div class="table-wrap"><table><thead><tr><th>Player</th><th>Team</th><th class="num">Mat</th><th class="num">Inns</th><th class="num">Overs</th><th class="num">Mdns</th><th class="num">Runs</th><th class="num">Wkts</th><th class="num">BBI</th><th class="num">Ave</th><th class="num">Econ</th><th class="num">SR</th></tr></thead><tbody>' +
+        stats.bowling.map(function (r) {
+          return '<tr><td>' + esc(r.name) + (mw && r.playerId === mw.playerId ? ' 🟣' : '') + '</td><td>' + esc(r.teamName || '—') + '</td>' +
+            '<td class="num">' + r.mat + '</td><td class="num">' + r.inns + '</td><td class="num">' + r.overs + '</td>' +
+            '<td class="num">' + r.maidens + '</td><td class="num">' + r.runs + '</td><td class="num"><strong>' + r.wkts + '</strong></td>' +
+            '<td class="num">' + esc(r.bbi || '—') + '</td><td class="num">' + num(r.ave) + '</td><td class="num">' + num(r.econ) + '</td><td class="num">' + num(r.sr, 1) + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    html += '</div>';
+    if (stats.fielding.length) {
+      html += '<div class="card"><h3>Fielding</h3><div class="table-wrap"><table><thead><tr><th>Player</th><th>Team</th><th class="num">Catches</th><th class="num">Stumpings</th><th class="num">Run-outs</th><th class="num">Total</th></tr></thead><tbody>' +
+        stats.fielding.map(function (r) {
+          return '<tr><td>' + esc(r.name) + '</td><td>' + esc(r.teamName || '—') + '</td><td class="num">' + r.catches + '</td>' +
+            '<td class="num">' + r.stumpings + '</td><td class="num">' + r.runouts + '</td><td class="num"><strong>' + r.total + '</strong></td></tr>';
+        }).join('') + '</tbody></table></div></div>';
+    }
+    html += '<div class="card"><h3>🏆 Man of the Match awards</h3>';
+    if (!stats.momAwards.length) html += '<div class="empty">No Man of the Match awards yet.</div>';
+    else {
+      html += '<div class="table-wrap"><table><thead><tr><th>Match</th><th>Date</th><th>Player</th><th class="num">Points</th><th></th></tr></thead><tbody>' +
+        stats.momAwards.map(function (a) {
+          var m = matches.filter(function (x) { return x.id === a.matchId; })[0];
+          return '<tr><td><a href="#/match/' + a.matchId + '">' + esc(m ? matchTitle(t, m) : a.matchId) + '</a></td>' +
+            '<td>' + fmtDate(m && m.date) + '</td><td><strong>' + esc(playerName(t, a.playerId)) + '</strong></td>' +
+            '<td class="num">' + a.points + '</td><td>' + (a.auto ? '<span class="badge">auto</span>' : '<span class="badge">organizer pick</span>') + '</td></tr>';
+        }).join('') + '</tbody></table></div>';
+    }
+    html += '</div>';
+    body.innerHTML = html;
   }
 
   function tabFixtures(body, t, matches) {
@@ -537,6 +721,18 @@
         '<input type="text" id="team-name" placeholder="Team name" required style="flex:1">' +
         '<button class="btn btn-primary" type="submit">Add team</button></div></form></div>';
     }
+    if (canManage && (t.teams || []).length) {
+      html += '<div class="card no-print"><h3>Add multiple players</h3>' +
+        '<p class="small muted">Paste player names separated by commas or new lines — they are added all at once. ' +
+        'Bulk-added players are set as <strong>All-rounder</strong>; edit individual roles later. ' +
+        'Prefer one by one? Use the Add player form under each team.</p>' +
+        '<form id="bulk-form"><div class="form-grid"><div><label for="bulk-team">Team</label><select id="bulk-team">' +
+        (t.teams || []).map(function (team) { return '<option value="' + team.id + '">' + esc(team.name) + '</option>'; }).join('') +
+        '</select></div></div>' +
+        '<label for="bulk-names">Player names (comma or new line separated)</label>' +
+        '<textarea id="bulk-names" rows="4" placeholder="Rahim, Karim, Jamal&#10;Sakib, Tamim"></textarea>' +
+        '<button class="btn btn-primary" type="submit" style="margin-top:.6rem">Add players</button></form></div>';
+    }
     if (!(t.teams || []).length) html += '<div class="empty">No teams yet.</div>';
     (t.teams || []).forEach(function (team) {
       var players = (t.players || []).filter(function (p) { return p.teamId === team.id; });
@@ -570,6 +766,26 @@
       t.teams.push({ id: Storage.uid('team'), name: name });
       Storage.saveTournament(t); Storage.logActivity(user().id, 'team.add', t.name + ': ' + name);
       toast('Team added.'); render();
+    };
+    var bulkForm = $('#bulk-form');
+    if (bulkForm) bulkForm.onsubmit = function (e) {
+      e.preventDefault();
+      if (!canManage) return toast('Not allowed.', 'error');
+      var teamId = $('#bulk-team').value;
+      var report = Storage.bulkAddPlayers(t, teamId, $('#bulk-names').value, settings.squadSize);
+      if (!report.added.length && !report.notAdded.length && !report.duplicatesSkipped) {
+        return toast('No names found — paste names separated by commas or new lines.', 'error');
+      }
+      if (report.added.length) {
+        Storage.saveTournament(t);
+        Storage.logActivity(user().id, 'player.bulkAdd', t.name + ': added ' + report.added.length +
+          ' player(s) to ' + teamName(t, teamId));
+      }
+      var msg = 'Added ' + report.added.length + ' player' + (report.added.length === 1 ? '' : 's') + '.';
+      if (report.duplicatesSkipped) msg += ' ' + report.duplicatesSkipped + ' duplicate' + (report.duplicatesSkipped === 1 ? '' : 's') + ' skipped.';
+      if (report.notAdded.length) msg += ' ' + report.notAdded.length + ' not added — squad full (max ' + settings.squadSize + '): ' + report.notAdded.join(', ') + '.';
+      toast(msg, report.added.length ? undefined : 'error');
+      render();
     };
     $all('.player-form', body).forEach(function (form) {
       form.onsubmit = function (e) {
@@ -955,8 +1171,8 @@
     if (!canSetup) html += '<div class="empty">Only organizers and assigned scorers can set up this match. You can still view the scorecard.</div>';
     if (locked) html += '<div class="card"><strong>Locked:</strong> this match is ' + esc(m.status) + '. Setup can no longer change (admins excepted). ' +
       (m.status === 'completed'
-        ? 'The result is final, so undo is locked — corrections need Reset score (admin/owner/co-organizer), then re-score.'
-        : 'Scoring corrections use Undo on the scoring page (unlimited while live).') + '</div>';
+        ? 'The result is final, so undo/redo are locked — corrections need Reset score (admin/owner/co-organizer), then re-score.'
+        : 'Scoring corrections use Undo/Redo on the scoring page (unlimited while live).') + '</div>';
     if (!m.teamAId || !m.teamBId) {
       html += '<div class="card"><strong>Teams TBD.</strong> Edit the match to fill in both teams before setup.' +
         (can('match.edit', { match: m, tournament: t }) ? ' <a class="btn btn-sm btn-primary" href="#/match/' + m.id + '/edit">Edit match</a>' : '') + '</div>';
@@ -1014,13 +1230,19 @@
       var batTeam = m.battingFirstTeamId, bowlTeam = batTeam === m.teamAId ? m.teamBId : m.teamAId;
       var batXI = m.playingXI[batTeam], bowlXI = m.playingXI[bowlTeam];
       function playerOpts(ids, sel) {
-        return ids.map(function (pid) { return '<option value="' + pid + '"' + (sel === pid ? ' selected' : '') + '>' + esc(playerName(t, pid)) + '</option>'; }).join('');
+        return ids.map(function (pid) {
+          var role = playerRole(t, pid);
+          return '<option value="' + pid + '"' + (sel === pid ? ' selected' : '') + '>' + esc(playerName(t, pid)) + (role ? ' (' + esc(role) + ')' : '') + '</option>';
+        }).join('');
       }
       html += '<form id="start-form"><div class="form-grid">' +
         '<div><label for="open-striker">Opening striker (' + esc(teamName(t, batTeam)) + ')</label><select id="open-striker">' + playerOpts(batXI, batXI[0]) + '</select></div>' +
         '<div><label for="open-nonstriker">Opening non-striker</label><select id="open-nonstriker">' + playerOpts(batXI, batXI[1]) + '</select></div>' +
         '<div><label for="open-bowler">Opening bowler (' + esc(teamName(t, bowlTeam)) + ')</label><select id="open-bowler">' + playerOpts(bowlXI, bowlXI[bowlXI.length - 1]) + '</select></div></div>' +
-        '<button class="btn btn-primary" type="submit" style="margin-top:.7rem">Start innings 1 →</button></form>';
+        '<button class="btn btn-primary" type="submit" style="margin-top:.7rem">Start innings 1 →</button></form>' +
+        (Storage.redoCount(m.id) && can('match.score', { match: m, tournament: t })
+          ? '<div class="row" style="margin-top:.6rem"><button class="btn" type="button" id="btn-redo-setup">↪ Redo (' + Storage.redoCount(m.id) + ') — restore undone balls</button></div>'
+          : '');
     } else {
       html += '<p class="muted">Complete the toss and select ' + ppt + ' players per team to start.</p>';
     }
@@ -1078,11 +1300,20 @@
         openingStrikerId: striker, openingNonStrikerId: nonStriker, openingBowlerId: bowler,
         target: null, balls: [] }];
       score.currentInnings = 0; score.status = 'live';
+      Storage.clearRedo(m.id); // manually starting the match diverges from any undone timeline
       Storage.saveScore(score, user().id);
       m.status = 'live'; Storage.saveMatch(m);
       if (t.status === 'draft') { t.status = 'ongoing'; Storage.saveTournament(t); }
       Storage.logActivity(user().id, 'match.start', matchTitle(t, m));
       toast('Match started. Good luck!'); navigate('#/match/' + m.id + '/score');
+    };
+    var brs2 = $('#btn-redo-setup');
+    if (brs2) brs2.onclick = function () {
+      var res = Storage.redoLastBall(m.id, user(), null);
+      if (!res.ok) return toast(res.reason === 'match-completed' ? 'Match is completed — redo is locked.' : 'Nothing to redo.', 'error');
+      Storage.logActivity(user().id, 'match.redo', matchTitle(t, m) + ' · match restarted from setup');
+      toast('Match restarted — undone balls restored.');
+      navigate('#/match/' + m.id + '/score'); render();
     };
     wireScorersPanel(app, t, m);
   }
@@ -1220,8 +1451,9 @@
       (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-danger" id="btn-delete-match">Delete match</button>' : '') +
       '<button class="btn" id="btn-print">🖨 Print scorecard</button></div>';
     if (m.result) html += '<div class="result-banner">🏆 ' + esc(m.result.text) + '</div>';
+    html += momCardHTML(t, m);
     if (m.status === 'completed' && can('match.score', { match: m, tournament: t })) {
-      html += '<p class="small muted no-print">Undo is locked once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score above and re-score it.</p>';
+      html += '<p class="small muted no-print">Undo/redo lock once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score above and re-score it.</p>';
     }
     if (!score || !score.innings.length) {
       html += '<div class="empty">This match has not started yet.' +
@@ -1253,9 +1485,11 @@
       deleteMatchFlow(t, Storage.getMatch(m.id), function () { navigate('#/tournament/' + t.id + '?tab=fixtures'); render(); });
     };
     wireScorersPanel(app, t, m);
+    wireMoMCard(t, m);
     if (m.status === 'live') {
       var lastSeen = score ? score.updatedAt : '';
       pollTimer = setInterval(function () {
+        if ($('#modal-backdrop')) return; // keep modal + scroll intact; retry next tick
         var s2 = Storage.loadScore(m.id);
         var m2 = Storage.getMatch(m.id);
         if ((s2 && s2.updatedAt !== lastSeen) || (m2 && m2.status !== 'live')) render();
@@ -1266,15 +1500,21 @@
   /* ---------- Live scoring ---------- */
   var scoringSession = null; // {matchId, loadedUpdatedAt, pickedBatterId, pickedBowlerId, inn2Order}
 
-  // Unlimited undo while live: one tap removes one ball, all the way back
-  // to ball zero (crossing innings boundaries). The label shows how many
-  // balls are currently scored = the remaining undo depth. Locked once
-  // the match is completed (Storage.undoLastBall enforces it too).
-  function undoButtonHTML(score, labelPrefix) {
+  // Unlimited undo/redo while live: Undo removes one ball per tap, all
+  // the way back to ball zero (crossing innings boundaries); Redo
+  // restores undone balls the same way. Labels show the remaining
+  // depths. Both lock once the match is completed (Storage enforces it
+  // too). Buttons are always rendered (disabled at zero) so the layout
+  // never shifts under the scorer's thumb.
+  function undoRedoHTML(score, matchId, labelPrefix) {
     var total = Storage.ballCount(score);
-    if (!total) return '<button class="btn" type="button" id="btn-undo" disabled>↩ Undo (no balls yet)</button>';
-    return '<button class="btn" type="button" id="btn-undo">↩ ' + (labelPrefix || 'Undo last ball') +
-      ' (' + total + ' ball' + (total === 1 ? '' : 's') + ' scored)</button>';
+    var redoN = Storage.redoCount(matchId);
+    var undo = total
+      ? '<button class="btn" type="button" id="btn-undo">↩ ' + (labelPrefix || 'Undo last ball') +
+        ' (' + total + ' ball' + (total === 1 ? '' : 's') + ' scored)</button>'
+      : '<button class="btn" type="button" id="btn-undo" disabled>↩ Undo (no balls yet)</button>';
+    var redo = '<button class="btn" type="button" id="btn-redo"' + (redoN ? '' : ' disabled') + '>↪ Redo (' + redoN + ')</button>';
+    return undo + redo;
   }
 
   function loadScoringState(t, m) {
@@ -1301,7 +1541,7 @@
     }
     if (m.status === 'completed') {
       app.innerHTML = '<div class="empty"><h2>Match completed</h2><p>' + esc(m.result ? m.result.text : '') + '</p>' +
-        '<p class="small muted">Undo is locked once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score on the scorecard and re-score it.</p>' +
+        '<p class="small muted">Undo/redo lock once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score on the scorecard and re-score it.</p>' +
         '<p><a class="btn" href="#/match/' + m.id + '">View scorecard</a></p></div>';
       return;
     }
@@ -1343,44 +1583,46 @@
         html += inningsBreakHTML(t, m, score, state);
       } else {
         html += '<div class="card"><h2>Innings complete</h2><p>Final score: ' + s.runs + '/' + s.wickets + ' (' + s.overs + ' ov).</p>' +
-          '<div class="row"><button class="btn btn-primary" id="btn-finish">Finish match &amp; compute result</button>' +
-          undoButtonHTML(score) + '</div>' +
-          '<p class="small muted">Undo stays available until you finish the match — once the result is final it locks, and corrections need Reset score.</p></div>';
+          '<div class="row"><button class="btn btn-primary" type="button" id="btn-finish">Finish match &amp; compute result</button>' +
+          undoRedoHTML(score, m.id) + '</div>' +
+          '<p class="small muted">Undo and redo stay available until you finish the match — once the result is final they lock, and corrections need Reset score.</p></div>';
       }
     } else if (state.pendingBatterEnd) {
       var avail = Scoring.getAvailableBatters(state);
       html += '<div class="card"><h2>New batter</h2><p class="muted">Wicket/retirement — choose who comes in at the ' + esc(state.pendingBatterEnd) + ' end:</p><div class="row">' +
         (avail.length ? avail.map(function (pid) {
           var b = state.batting[pid];
-          return '<button class="btn" data-pick-batter="' + pid + '">' + esc(playerName(t, pid)) + (b && b.retiredHurt ? ' (retired hurt — returning)' : '') + '</button>';
+          return '<button class="btn" type="button" data-pick-batter="' + pid + '">' + esc(playerName(t, pid)) + (b && b.retiredHurt ? ' (retired hurt — returning)' : '') + '</button>';
         }).join('') : '<span class="muted">No batters available.</span>') + '</div>' +
-        '<div class="row" style="margin-top:.7rem">' + undoButtonHTML(score) + '</div></div>';
+        '<div class="row" style="margin-top:.7rem">' + undoRedoHTML(score, m.id) + '</div></div>';
     } else if (state.pendingBowler) {
       var elig = Scoring.getEligibleBowlers(state, innMeta.bowlingXI);
-      html += '<div class="card"><h2>Next bowler</h2><p class="muted">Over complete. Bowlers who bowled the previous over or hit the max-overs limit are disabled.</p><div class="row">' +
+      html += '<div class="card"><h2>Next bowler</h2><p class="muted">Over complete. Any player in the XI can bowl — including the wicket-keeper. Only bowlers who bowled the previous over or hit the max-overs limit are disabled.</p><div class="row">' +
         elig.map(function (e) {
-          return '<button class="btn" data-pick-bowler="' + e.playerId + '"' + (e.eligible ? '' : ' disabled title="' + esc(e.reason) + '"') + '>' +
-            esc(playerName(t, e.playerId)) + (e.eligible ? '' : ' <span class="small">(' + esc(e.reason) + ')</span>') + '</button>';
+          var role = playerRole(t, e.playerId);
+          return '<button class="btn" type="button" data-pick-bowler="' + e.playerId + '"' + (e.eligible ? '' : ' disabled title="' + esc(e.reason) + '"') + '>' +
+            esc(playerName(t, e.playerId)) + (role ? ' <span class="small muted">(' + esc(role) + ')</span>' : '') +
+            (e.eligible ? '' : ' <span class="small">(' + esc(e.reason) + ')</span>') + '</button>';
         }).join('') + '</div>' +
-        '<div class="row" style="margin-top:.7rem">' + undoButtonHTML(score) + '</div></div>';
+        '<div class="row" style="margin-top:.7rem">' + undoRedoHTML(score, m.id) + '</div></div>';
     } else {
       var ex = settings.extrasEnabled || {};
       html += '<div class="card"><h2 style="margin-top:0">Ball</h2>' +
         '<div class="score-pad">' +
-        [0, 1, 2, 3].map(function (r) { return '<button class="score-btn" data-runs="' + r + '">' + r + '</button>'; }).join('') +
-        '<button class="score-btn boundary" data-runs="' + settings.boundaryFourRuns + '">' + settings.boundaryFourRuns + '</button>' +
-        '<button class="score-btn boundary" data-runs="' + settings.boundarySixRuns + '">' + settings.boundarySixRuns + '</button>' +
+        [0, 1, 2, 3].map(function (r) { return '<button class="score-btn" type="button" data-runs="' + r + '">' + r + '</button>'; }).join('') +
+        '<button class="score-btn boundary" type="button" data-runs="' + settings.boundaryFourRuns + '">' + settings.boundaryFourRuns + '</button>' +
+        '<button class="score-btn boundary" type="button" data-runs="' + settings.boundarySixRuns + '">' + settings.boundarySixRuns + '</button>' +
         '</div><div class="extra-pad">' +
-        '<button class="extra-btn" data-extra="wide">Wide</button>' +
-        '<button class="extra-btn" data-extra="noball">No-ball</button>' +
-        (ex.byes ? '<button class="extra-btn" data-extra="bye">Bye</button>' : '') +
-        (ex.legByes ? '<button class="extra-btn" data-extra="legbye">Leg-bye</button>' : '') +
-        (ex.overthrows ? '<button class="extra-btn" data-extra="overthrow">Overthrow</button>' : '') +
+        '<button class="extra-btn" type="button" data-extra="wide">Wide</button>' +
+        '<button class="extra-btn" type="button" data-extra="noball">No-ball</button>' +
+        (ex.byes ? '<button class="extra-btn" type="button" data-extra="bye">Bye</button>' : '') +
+        (ex.legByes ? '<button class="extra-btn" type="button" data-extra="legbye">Leg-bye</button>' : '') +
+        (ex.overthrows ? '<button class="extra-btn" type="button" data-extra="overthrow">Overthrow</button>' : '') +
         '</div>' +
-        '<button class="score-btn wicket-btn" id="btn-wicket" style="width:100%;margin-top:.6rem">WICKET</button>' +
-        '<div class="row" style="margin-top:.8rem">' + undoButtonHTML(score) +
-        '<button class="btn" id="btn-end-innings">End innings</button>' +
-        '<button class="btn btn-danger" id="btn-nr">No result</button></div></div>';
+        '<button class="score-btn wicket-btn" type="button" id="btn-wicket" style="width:100%;margin-top:.6rem">WICKET</button>' +
+        '<div class="row" style="margin-top:.8rem">' + undoRedoHTML(score, m.id) +
+        '<button class="btn" type="button" id="btn-end-innings">End innings</button>' +
+        '<button class="btn btn-danger" type="button" id="btn-nr">No result</button></div></div>';
     }
 
     html += '<h2>Scorecard</h2>' + inningsScorecardHTML(t, m, innMeta, state);
@@ -1417,8 +1659,9 @@
       if (!res.ok) return toast(res.error, 'error');
       var storedBall = { batRuns: ball.batRuns || 0, extraType: ball.extraType || null, extraRuns: ball.extraRuns || 0,
         wicket: ball.wicket || null, bowlerId: ball.bowlerId, strikerId: ball.strikerId, nonStrikerId: ball.nonStrikerId };
-      cur.score.innings[cur.score.currentInnings].balls.push(storedBall);
-      Storage.saveScore(cur.score, user().id);
+      // appendBall persists the ball and clears the redo stack (a new
+      // ball diverges from any undone timeline).
+      Storage.appendBall(m.id, storedBall, user().id);
       Storage.logActivity(user().id, 'match.ball', matchTitle(t, m) + ' · ' + res.computed.description);
       refreshAfterSave();
     }
@@ -1454,7 +1697,7 @@
           scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
           render();
         } else if (res.reason === 'match-completed') {
-          toast('Match is completed — undo is locked. Use Reset score to correct it.', 'error');
+          toast('Match is completed — undo/redo are locked. Use Reset score to correct it.', 'error');
         } else if (res.reason === 'not-allowed') {
           toast('Not allowed.', 'error');
         } else {
@@ -1479,11 +1722,38 @@
       }
       refreshAfterSave();
     };
+    var brd = $('#btn-redo');
+    if (brd) brd.onclick = function () {
+      if (brd.disabled) return;
+      var res = Storage.redoLastBall(m.id, user(), scoringSession.loadedUpdatedAt);
+      if (!res.ok) {
+        if (res.reason === 'conflict') {
+          toast('Score was updated by ' + userName(res.updatedBy) + ' at ' + fmtTime(res.updatedAt) + ' — reloading latest.', 'error');
+          scoringSession.loadedUpdatedAt = res.updatedAt;
+          scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
+          render();
+        } else if (res.reason === 'match-completed') {
+          toast('Match is completed — redo is locked. Use Reset score to correct it.', 'error');
+        } else if (res.reason === 'not-allowed') {
+          toast('Not allowed.', 'error');
+        } else {
+          toast('Nothing to redo.', 'error');
+        }
+        return;
+      }
+      Storage.logActivity(user().id, 'match.redo', matchTitle(t, m) + ' · ' + res.ballsRemaining +
+        ' ball(s) scored' + (res.matchRestarted ? ' · match restarted' : res.inningsRestored ? ' · innings restored' : ''));
+      if (res.matchRestarted) toast('Match restarted — undone balls restored.');
+      else if (res.inningsRestored) toast('Innings ' + (res.currentInnings + 1) + ' restored.');
+      else toast('Ball redone.');
+      refreshAfterSave();
+    };
     var bei = $('#btn-end-innings');
     if (bei) bei.onclick = function () {
       confirmModal('End innings?', 'Close this innings now (e.g. declaration / rain-shortened)? The other innings or result follows.', 'End innings', function () {
         var sc = Storage.loadScore(m.id);
         sc.innings[sc.currentInnings].endedManually = true;
+        Storage.clearRedo(m.id); // manual end diverges from any undone timeline
         Storage.saveScore(sc, user().id);
         Storage.logActivity(user().id, 'match.endInnings', matchTitle(t, m));
         refreshAfterSave();
@@ -1494,7 +1764,8 @@
       confirmModal('No result?', 'Mark this match as no-result (e.g. washed out)? Points: no-result points each.', 'Mark no result', function () {
         var sc = Storage.loadScore(m.id);
         m.result = { type: 'nr', winnerTeamId: null, text: 'No result', innings: inningsSummaries(t, m, sc) };
-        m.status = 'completed'; Storage.saveMatch(m);
+        attachMoM(t, m, sc, m.result);
+        m.status = 'completed'; Storage.clearRedo(m.id); Storage.saveMatch(m);
         sc.status = 'completed'; Storage.saveScore(sc, user().id);
         Storage.logActivity(user().id, 'match.noResult', matchTitle(t, m));
         toast('Match marked no-result.'); navigate('#/match/' + m.id);
@@ -1515,7 +1786,10 @@
     if (!scoringSession.inn2Order) scoringSession.inn2Order = (m.playingXI[batTeam] || []).slice();
     var order = scoringSession.inn2Order;
     function opts(ids, sel) {
-      return ids.map(function (pid) { return '<option value="' + pid + '"' + (sel === pid ? ' selected' : '') + '>' + esc(playerName(t, pid)) + '</option>'; }).join('');
+      return ids.map(function (pid) {
+        var role = playerRole(t, pid);
+        return '<option value="' + pid + '"' + (sel === pid ? ' selected' : '') + '>' + esc(playerName(t, pid)) + (role ? ' (' + esc(role) + ')' : '') + '</option>';
+      }).join('');
     }
     return '<div class="card"><h2>Innings break</h2><p><strong>' + esc(teamName(t, bowlTeam)) + '</strong> scored ' +
       s1.runs + '/' + s1.wickets + ' (' + s1.overs + ' ov). <strong>' + esc(teamName(t, batTeam)) + '</strong> need ' + (s1.runs + 1) + ' to win.</p>' +
@@ -1529,7 +1803,7 @@
       '<div><label for="inn2-nonstriker">Opening non-striker</label><select id="inn2-nonstriker">' + opts(order, order[1]) + '</select></div>' +
       '<div><label for="inn2-bowler">Opening bowler (' + esc(teamName(t, bowlTeam)) + ')</label><select id="inn2-bowler">' + opts(m.playingXI[bowlTeam] || [], (m.playingXI[bowlTeam] || []).slice(-1)[0]) + '</select></div></div>' +
       '<div class="row" style="margin-top:.8rem"><button class="btn btn-primary" type="submit">Start innings 2 →</button>' +
-      undoButtonHTML(score, 'Undo last ball of innings 1') + '</div></form></div>';
+      undoRedoHTML(score, m.id, 'Undo last ball of innings 1') + '</div></form></div>';
   }
   function wireInningsBreak(app, t, m, refreshAfterSave) {
     $all('[data-inn2-move]', app).forEach(function (btn) {
@@ -1556,6 +1830,7 @@
         openingStrikerId: striker, openingNonStrikerId: nonStriker, openingBowlerId: bowler,
         target: s1.runs + 1, balls: [] });
       sc.currentInnings = 1;
+      Storage.clearRedo(m.id); // manually starting innings 2 diverges from any undone timeline
       Storage.saveScore(sc, user().id);
       Storage.logActivity(user().id, 'match.innings2', matchTitle(t, m) + ' · target ' + (s1.runs + 1));
       scoringSession.inn2Order = null;

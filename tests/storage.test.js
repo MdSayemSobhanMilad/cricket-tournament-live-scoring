@@ -241,8 +241,9 @@ function scoreBall(settings, partial) {
   if (st.pendingBatterEnd === 'nonstriker') b.nonStrikerId = partial.incomingBatter;
   const r = Scoring.applyBall(st, JSON.parse(JSON.stringify(b)));
   if (!r.ok) throw new Error('scoreBall failed: ' + r.error);
-  inn.balls.push(b);
-  Storage.saveScore(score, 'u_admin');
+  // appendBall is the app's ball-entry path: persists + clears redo stack.
+  const ap = Storage.appendBall('m1', b, 'u_admin');
+  if (!ap.ok) throw new Error('appendBall failed: ' + ap.reason);
   return derive(Storage.loadScore('m1'), settings);
 }
 function strikerNow(settings) { return derive(Storage.loadScore('m1'), settings).strikerId; }
@@ -387,6 +388,190 @@ test('undo: manually ended innings reopens; manual end at zero balls resets to s
   res = Storage.undoLastBall('m1', env2.admin);
   ok(res.ok && res.matchResetToUpcoming === true, 'undoing a zero-ball manual end resets to start');
   eq(Storage.getMatch('m1').status, 'upcoming', 'match upcoming');
+});
+
+/* ---------------- Redo (mirror of undo) ---------------- */
+
+test('redo: undo then redo round-trip restores the exact state', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 1 });
+  scoreBall(settings, { extraType: 'wide', extraRuns: 1 });
+  scoreBall(settings, { batRuns: 4 });
+  scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: strikerNow(settings), outEnd: 'striker' } });
+  scoreBall(settings, { batRuns: 2, incomingBatter: 'a3' });
+  const full = derive(Storage.loadScore('m1'), settings);
+  eq(Storage.redoCount('m1'), 0, 'redo stack empty before undo');
+  for (let i = 0; i < 3; i++) ok(Storage.undoLastBall('m1', admin).ok, 'undo ' + i);
+  eq(Storage.redoCount('m1'), 3, 'three redo entries');
+  for (let i = 0; i < 3; i++) {
+    const res = Storage.redoLastBall('m1', admin);
+    ok(res.ok, 'redo ' + i + ' ok (' + (res.reason || '') + ')');
+    eq(res.redoRemaining, 2 - i, 'redoRemaining decrements');
+  }
+  eq(JSON.stringify(derive(Storage.loadScore('m1'), settings)), JSON.stringify(full),
+    'derived state identical after undo+redo round-trip');
+  eq(Storage.redoLastBall('m1', admin).reason, 'nothing-to-redo', 'stack exhausted');
+});
+
+test('redo: crosses innings boundary — innings 2 restored with target, then balls', () => {
+  const { admin, settings } = undoSetup({ playersPerTeam: 3, squadSize: 3 });
+  scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: 'a1', outEnd: 'striker' } });
+  scoreBall(settings, { wicket: { type: 'bowled', outPlayerId: 'a3', outEnd: 'striker' }, incomingBatter: 'a3' });
+  const sc = Storage.loadScore('m1');
+  sc.innings.push({ battingTeamId: 'B', bowlingTeamId: 'A',
+    battingOrder: ['b1', 'b2', 'b3', 'b4', 'b5'], bowlingXI: ['a1', 'a2', 'a3', 'a4', 'a5'],
+    openingStrikerId: 'b1', openingNonStrikerId: 'b2', openingBowlerId: 'a5', target: 1, balls: [] });
+  sc.currentInnings = 1;
+  Storage.saveScore(sc, 'u_admin');
+  scoreBall(settings, { batRuns: 0 });
+  scoreBall(settings, { batRuns: 1 }); // winning run
+  const full2 = derive(Storage.loadScore('m1'), settings);
+  // Undo: winning ball, dot ball, then boundary-cross into innings 1.
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo winning ball');
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo dot ball (innings 2 empty)');
+  const cross = Storage.undoLastBall('m1', admin);
+  ok(cross.ok && cross.inningsReopened === true, 'boundary undo reopens innings 1');
+  eq(Storage.loadScore('m1').innings.length, 1, 'innings 2 dropped');
+  // Redo: restores innings-1 ball AND recreates innings 2.
+  let res = Storage.redoLastBall('m1', admin);
+  ok(res.ok, 'boundary redo ok');
+  eq(res.inningsRestored, true, 'innings 2 restored');
+  eq(res.currentInnings, 1, 'back in innings 2');
+  eq(Storage.loadScore('m1').innings.length, 2, 'innings 2 record recreated');
+  eq(Storage.loadScore('m1').innings[1].target, 1, 'target restored');
+  eq(Storage.loadScore('m1').innings[1].balls.length, 0, 'innings 2 empty again');
+  res = Storage.redoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 3, 'redo dot ball');
+  res = Storage.redoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 4, 'redo winning ball');
+  eq(JSON.stringify(derive(Storage.loadScore('m1'), settings)), JSON.stringify(full2),
+    'innings 2 state identical after redo round-trip');
+});
+
+test('redo: from zero balls restarts the match live with setup intact', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 4 });
+  scoreBall(settings, { batRuns: 1 });
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo to 1');
+  const z = Storage.undoLastBall('m1', admin);
+  ok(z.ok && z.matchResetToUpcoming === true, 'undo to zero');
+  eq(Storage.loadScore('m1'), null, 'score record gone');
+  eq(Storage.redoCount('m1'), 2, 'redo stack survives reset-to-upcoming');
+  let res = Storage.redoLastBall('m1', admin);
+  ok(res.ok, 'redo from zero ok');
+  eq(res.matchRestarted, true, 'match restarted');
+  eq(res.ballsRemaining, 1, 'one ball restored');
+  eq(Storage.getMatch('m1').status, 'live', 'match live again');
+  eq(derive(Storage.loadScore('m1'), settings).runs, 4, 'first ball (four) restored');
+  res = Storage.redoLastBall('m1', admin);
+  ok(res.ok && res.ballsRemaining === 2, 'second ball restored');
+  eq(derive(Storage.loadScore('m1'), settings).runs, 5, 'score 5 restored');
+});
+
+test('redo: scoring a new ball clears the redo stack (divergence)', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 1 });
+  scoreBall(settings, { batRuns: 2 });
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo one');
+  eq(Storage.redoCount('m1'), 1, 'one redo entry');
+  scoreBall(settings, { batRuns: 6 }); // new ball via appendBall
+  eq(Storage.redoCount('m1'), 0, 'redo stack cleared by new ball');
+  eq(Storage.redoLastBall('m1', admin).reason, 'nothing-to-redo', 'redo refused after divergence');
+  eq(derive(Storage.loadScore('m1'), settings).runs, 7, 'new timeline stands (1 + 6)');
+});
+
+test('redo: locked after completion; permission + conflict guards', () => {
+  const { admin, scorer, plain, viewer, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 2 });
+  scoreBall(settings, { batRuns: 2 });
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo one');
+  eq(Storage.redoLastBall('m1', plain).reason, 'not-allowed', 'plain user refused');
+  eq(Storage.redoLastBall('m1', viewer).reason, 'not-allowed', 'viewer refused');
+  eq(Storage.redoLastBall('m1', null).reason, 'not-allowed', 'logged-out refused');
+  eq(Storage.redoLastBall('m1', admin, 'stale-timestamp').reason, 'conflict', 'stale writer refused');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 1, 'refusals changed nothing');
+  const cur = Storage.loadScore('m1');
+  ok(Storage.redoLastBall('m1', scorer, cur.updatedAt).ok, 'assigned scorer may redo');
+  // Complete the match: redo locks even with entries on the stack.
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo again to seed stack');
+  const m = Storage.getMatch('m1');
+  m.status = 'completed'; m.result = { type: 'win', text: 'Alpha won' };
+  Storage.saveMatch(m);
+  const sc = Storage.loadScore('m1'); sc.status = 'completed'; Storage.saveScore(sc, 'u_admin');
+  eq(Storage.redoLastBall('m1', admin).reason, 'match-completed', 'redo locked after completion');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 1, 'completed state unchanged');
+});
+
+/* ---------------- Bulk player add ---------------- */
+
+test('bulk add: parser splits commas/newlines, trims, dedupes case-insensitively', () => {
+  const p = Storage.parseBulkNames(' Rahim, Karim\nJamal,,rahim \n Sakib , Tamim\r\n');
+  eq(JSON.stringify(p.names), JSON.stringify(['Rahim', 'Karim', 'Jamal', 'Sakib', 'Tamim']), 'parsed names');
+  eq(p.duplicatesSkipped, 1, 'one in-input duplicate');
+  eq(Storage.parseBulkNames('').names.length, 0, 'empty input -> no names');
+  eq(Storage.parseBulkNames(' , \n ,').names.length, 0, 'separators only -> no names');
+});
+
+test('bulk add: squad limit partial add, existing names skipped, all-rounder role', () => {
+  resetStubs();
+  Storage.seedIfNeeded();
+  const t = { id: 't1', name: 'Cup', ownerId: 'u_admin', settings: {},
+    teams: [{ id: 'A', name: 'Alpha' }, { id: 'B', name: 'Beta' }],
+    players: [
+      { id: 'p1', name: 'Rahim', teamId: 'A', role: 'Batter' },
+      { id: 'p2', name: 'Karim', teamId: 'A', role: 'Bowler' },
+      { id: 'p3', name: 'Rahim', teamId: 'B', role: 'Batter' }
+    ], assignments: [] };
+  // Squad max 4, team A has 2 -> room for 2. Input: 2 new, 1 existing, 1 overflow, 1 in-input dupe.
+  const report = Storage.bulkAddPlayers(t, 'A', 'Jamal, Sakib, rahim, Tamim, jamal', 4);
+  eq(JSON.stringify(report.added), JSON.stringify(['Jamal', 'Sakib']), 'two added up to squad limit');
+  eq(JSON.stringify(report.notAdded), JSON.stringify(['Tamim']), 'overflow reported');
+  eq(report.existingSkipped, 1, 'existing name skipped');
+  eq(report.duplicatesSkipped, 2, 'existing + in-input duplicates counted');
+  const teamA = t.players.filter(p => p.teamId === 'A');
+  eq(teamA.length, 4, 'squad exactly at limit');
+  ok(teamA.filter(p => p.name === 'Jamal' || p.name === 'Sakib').every(p => p.role === 'All-rounder'),
+    'bulk-added players are All-rounder');
+  // Same name in a DIFFERENT team is fine (Rahim exists in B already; add to A blocked, add new to B works).
+  const r2 = Storage.bulkAddPlayers(t, 'B', 'Jamal', 4);
+  eq(JSON.stringify(r2.added), JSON.stringify(['Jamal']), 'same name allowed in another team');
+});
+
+/* ---------------- Wicket-keeper can bowl ---------------- */
+
+test('wicket-keeper can bowl: role never blocks eligibility; over rules still apply', () => {
+  const settings = Object.assign({}, Settings.DEFAULT_SETTINGS,
+    { oversPerInnings: 5, playersPerTeam: 5, squadSize: 5, maxOversPerBowlerMode: 'custom', maxOversPerBowler: 2 });
+  const xi = ['wk1', 'b2', 'b3', 'b4', 'b5']; // wk1 is the wicket-keeper (role label only)
+  const st = Scoring.createState({ battingTeamId: 'A', bowlingTeamId: 'B',
+    battingOrder: ['a1', 'a2', 'a3', 'a4', 'a5'], bowlingXI: xi,
+    openingStrikerId: 'a1', openingNonStrikerId: 'a2', openingBowlerId: 'wk1',
+    settings, target: null, playerNames: {} });
+  const bowlOver = (bowlerId) => {
+    for (let i = 0; i < 6; i++) {
+      const r = Scoring.applyBall(st, { batRuns: 1, extraType: null, extraRuns: 0, wicket: null,
+        bowlerId, strikerId: st.strikerId, nonStrikerId: st.nonStrikerId });
+      if (!r.ok) throw new Error('ball failed: ' + r.error);
+    }
+  };
+  // Opening over by the wicket-keeper works.
+  bowlOver('wk1');
+  eq(st.pendingBowler, true, 'over complete, bowler change due');
+  let elig = Scoring.getEligibleBowlers(st, xi);
+  eq(elig.filter(e => e.playerId === 'wk1')[0].eligible, false, 'WK blocked only by consecutive-overs rule');
+  ok(/previous over/.test(elig.filter(e => e.playerId === 'wk1')[0].reason), 'reason is consecutive overs, not role');
+  ok(Scoring.setBowler(st, 'b2').ok, 'b2 takes next over');
+  bowlOver('b2');
+  elig = Scoring.getEligibleBowlers(st, xi);
+  eq(elig.filter(e => e.playerId === 'wk1')[0].eligible, true, 'WK eligible again after one over rest');
+  ok(Scoring.setBowler(st, 'wk1').ok, 'WK bowls again');
+  bowlOver('wk1'); // wk1 now at max 2 overs
+  ok(Scoring.setBowler(st, 'b3').ok, 'b3 takes next over');
+  bowlOver('b3');
+  elig = Scoring.getEligibleBowlers(st, xi);
+  const wkElig = elig.filter(e => e.playerId === 'wk1')[0];
+  eq(wkElig.eligible, false, 'WK blocked at max overs');
+  ok(/max 2 overs/.test(wkElig.reason), 'reason is max-overs limit, not role');
 });
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
