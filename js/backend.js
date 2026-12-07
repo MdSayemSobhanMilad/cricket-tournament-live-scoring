@@ -6,7 +6,7 @@
  * unchanged behavior — file:// and offline use keep working). In
  * CLOUD mode (served over http(s) with a reachable /api/health) the
  * dataset is a cache bootstrapped from GET /api/state and kept fresh
- * by polling GET /api/changes every 2.5s, so every browser/device
+ * by polling GET /api/changes every 5s, so every browser/device
  * sees the same live data.
  *
  * Facades: Backend.storage / Backend.auth expose the same names app.js
@@ -34,7 +34,7 @@
   var AuthLocal = global.Auth;
   var Scoring = global.Scoring;
   var Settings = global.Settings;
-  var config = global.APP_CONFIG || { apiBase: '/api', probeTimeoutMs: 1500, pollMs: 2500 };
+  var config = global.APP_CONFIG || { apiBase: '/api', probeTimeoutMs: 1500, pollMs: 5000 };
 
   function clone(x) { return x == null ? x : JSON.parse(JSON.stringify(x)); }
   function nowISO() { return new Date().toISOString(); }
@@ -261,7 +261,7 @@
         // old auth state (a public payload's visibleTournamentIds
         // would delete private tournaments; its authenticated:false
         // must not kill a fresh login). Discard it — the next poll
-        // (2.5s, watermark unadvanced) resyncs under the new token.
+        // (5s, watermark unadvanced) resyncs under the new token.
         return;
       }
       if (res.status === 200 && res.json) {
@@ -291,7 +291,7 @@
 
   function startPolling() {
     if (pollTimer) return;
-    pollTimer = setInterval(pollOnce, config.pollMs || 2500);
+    pollTimer = setInterval(pollOnce, config.pollMs || 5000);
   }
 
   /* ---------------- init ---------------- */

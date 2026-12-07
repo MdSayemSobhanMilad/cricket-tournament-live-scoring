@@ -80,7 +80,7 @@ function makeEnv() {
     Auth: { currentUser: () => null, findUser: () => null, login: () => ({ ok: false }), logout: () => {} },
     Scoring: {},
     Settings: { DEFAULT_SETTINGS: { overs: 20 }, effective: () => ({}) },
-    APP_CONFIG: { apiBase: '/api', probeTimeoutMs: 1500, pollMs: 2500 },
+    APP_CONFIG: { apiBase: '/api', probeTimeoutMs: 1500, pollMs: 5000 },
     fetch: (url, opts) => {
       opts = opts || {};
       const auth = (opts.headers && opts.headers.Authorization) || null;

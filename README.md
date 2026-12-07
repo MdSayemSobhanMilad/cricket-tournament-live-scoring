@@ -1,5 +1,7 @@
 # Cricket Tournament & Live Scoring
 
+**Version:** v8.2.2 (cloud live-sync polling every ~5 seconds; SRS v2.0.4)
+
 Cricket tournament management and live ball-by-ball scoring, built with plain
 HTML, CSS, and vanilla JavaScript — no frontend frameworks, no build tools,
 no external/CDN resources. The app runs in **two modes**, auto-detected at
@@ -60,7 +62,7 @@ showed Vercel's non-framework catch-all only matching
 single-segment paths, which broke `/api/auth/login`.) All `/api/*`
 URLs behave exactly as listed below.
 
-Cloud notes: live updates poll every ~2.5 seconds, so spectators see a new
+Cloud notes: live updates poll every ~5 seconds, so spectators see a new
 ball within a few seconds. Two scorers can score the same match from
 different phones: score writes are version-checked, and a ball entered
 against a stale view is recomputed against the fresh state (or refused with
@@ -428,7 +430,7 @@ tests/api.test.js           Node tests for the cloud API handlers vs in-memory D
 package.json                API dependencies (@neondatabase/serverless, bcryptjs, jsonwebtoken) + npm test
 vercel.json                 Vercel function config + no-store API headers
 .env.example                DATABASE_URL / JWT_SECRET / SETUP_TOKEN reference
-docs/SRS.md                 Software Requirements Specification (v2.0.3, incl. cloud API)
+docs/SRS.md                 Software Requirements Specification (v2.0.4, incl. cloud API)
 README.md                   This file
 ```
 
@@ -518,7 +520,7 @@ permission/conflict guards, manually-ended innings reopening).
   export/import. Live cross-tab updates work within one browser; viewers on
   other devices will not see updates until data is exported/imported.
   **Cloud mode** removes this limitation: data lives in Neon Postgres and
-  every device sees the same live state (polling ~2.5 s). Keep exporting
+  every device sees the same live state (polling ~5 s). Keep exporting
   backups before big changes anyway.
 - **Cloud mode needs internet and a Vercel + Neon account** (free tiers are
   enough for a tournament). Neon's free compute pauses after ~5 idle

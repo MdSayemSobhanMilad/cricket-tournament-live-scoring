@@ -1,6 +1,6 @@
 {
   "name": "cricket-tournament-live-scoring",
-  "version": "8.2.1",
+  "version": "8.2.2",
   "private": true,
   "description": "Cricket tournament management & live ball-by-ball scoring. Static vanilla-JS frontend; optional Vercel + Neon Postgres cloud mode for shared multi-device data.",
   "scripts": {

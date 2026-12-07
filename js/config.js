@@ -7,5 +7,5 @@
  */
 (function (global) {
   'use strict';
-  global.APP_CONFIG = { apiBase: '/api', probeTimeoutMs: 1500, pollMs: 2500 };
+  global.APP_CONFIG = { apiBase: '/api', probeTimeoutMs: 1500, pollMs: 5000 };
 })(typeof window !== 'undefined' ? window : globalThis);
