@@ -1,10 +1,10 @@
 {
   "name": "cricket-tournament-live-scoring",
-  "version": "8.0.0",
+  "version": "8.2.1",
   "private": true,
   "description": "Cricket tournament management & live ball-by-ball scoring. Static vanilla-JS frontend; optional Vercel + Neon Postgres cloud mode for shared multi-device data.",
   "scripts": {
-    "test": "node tests/scoring.test.js && node tests/storage.test.js && node tests/stats.test.js && node tests/scroll.test.js && node tests/pdf.test.js && node tests/api.test.js"
+    "test": "node tests/scoring.test.js && node tests/storage.test.js && node tests/stats.test.js && node tests/scroll.test.js && node tests/pdf.test.js && node tests/api.test.js && node tests/backend-race.test.js"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.0.1",

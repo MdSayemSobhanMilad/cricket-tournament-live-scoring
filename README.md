@@ -428,7 +428,7 @@ tests/api.test.js           Node tests for the cloud API handlers vs in-memory D
 package.json                API dependencies (@neondatabase/serverless, bcryptjs, jsonwebtoken) + npm test
 vercel.json                 Vercel function config + no-store API headers
 .env.example                DATABASE_URL / JWT_SECRET / SETUP_TOKEN reference
-docs/SRS.md                 Software Requirements Specification (v2.0.2, incl. cloud API)
+docs/SRS.md                 Software Requirements Specification (v2.0.3, incl. cloud API)
 README.md                   This file
 ```
 
@@ -455,9 +455,10 @@ Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|
 npm test
 ```
 
-runs all six suites (222 tests): scoring (20), storage (36), stats (7),
-scroll (5), pdf (7), and the cloud API (147, including grouped
-file-routing simulation and watermark-robustness regression tests). Individual suites:
+runs all seven suites (230 tests): scoring (20), storage (36), stats (7),
+scroll (5), pdf (7), the cloud API (147, including grouped
+file-routing simulation and watermark-robustness regression tests), and
+backend session-race regressions (8). Individual suites:
 `node tests/<name>.test.js`.
 
 API tests run the real handlers against an in-memory database: setup

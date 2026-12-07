@@ -44,6 +44,7 @@
   var online = true;
   var token = null;
   var tokenUserId = null;
+  var authGen = 0; // bumped on every token clear; guards login() resolving after a logout
   var watermark = null;
   var epoch = '0';
   var pollTimer = null;
@@ -82,18 +83,24 @@
   }
 
   /* ---------------- HTTP ---------------- */
+  // Every request captures the token it was SENT with. Auth-loss
+  // signals (401, authenticated:false) are only honored when that
+  // sent token is still the current token: a slow public response
+  // (sent before login, e.g. during a Neon cold start) must never
+  // kill a session that was established after it was sent.
   function api(path, opts) {
     opts = opts || {};
+    var sentToken = token;
     var headers = { 'Content-Type': 'application/json' };
-    if (token) headers['Authorization'] = 'Bearer ' + token;
+    if (sentToken) headers['Authorization'] = 'Bearer ' + sentToken;
     return fetch(config.apiBase + path, { method: opts.method || 'GET', headers: headers,
       body: opts.body != null ? JSON.stringify(opts.body) : undefined, cache: 'no-store' })
       .then(function (res) {
         return res.text().then(function (text) {
           var json = null;
           try { json = text ? JSON.parse(text) : null; } catch (e) {}
-          if (res.status === 401 && token && !opts.allow401) handleAuthLost();
-          return { status: res.status, json: json };
+          if (res.status === 401 && sentToken && sentToken === token && !opts.allow401) handleAuthLost();
+          return { status: res.status, json: json, sentToken: sentToken };
         });
       });
   }
@@ -103,7 +110,7 @@
 
   function handleAuthLost() {
     if (!token) return;
-    token = null; tokenUserId = null;
+    token = null; tokenUserId = null; authGen++;
     try {
       sessionStorage.removeItem('cricket_cloud_token');
       sessionStorage.removeItem('cricket_cloud_user');
@@ -212,11 +219,19 @@
 
   function fetchState() {
     return api('/state').then(function (res) {
+      if (res.sentToken !== token) {
+        // Auth changed while this request was in flight (login or
+        // logout landed first). The response describes the OLD auth
+        // state: applying it could wipe the new session's private
+        // data/users, and its authenticated flag must not clear the
+        // new token. Discard it and refetch under the current token.
+        return fetchState();
+      }
       if (res.status === 200 && res.json) {
         applyState(res.json);
         setOnline(true);
-        if (token && !res.json.authenticated) {
-          token = null; tokenUserId = null;
+        if (res.sentToken && !res.json.authenticated) {
+          token = null; tokenUserId = null; authGen++;
           try {
             sessionStorage.removeItem('cricket_cloud_token');
             sessionStorage.removeItem('cricket_cloud_user');
@@ -241,19 +256,27 @@
       '&epoch=' + encodeURIComponent(epoch);
     api(path).then(function (res) {
       pollInFlight = false;
+      if (res.sentToken !== token) {
+        // Auth changed mid-flight: this payload was computed for the
+        // old auth state (a public payload's visibleTournamentIds
+        // would delete private tournaments; its authenticated:false
+        // must not kill a fresh login). Discard it — the next poll
+        // (2.5s, watermark unadvanced) resyncs under the new token.
+        return;
+      }
       if (res.status === 200 && res.json) {
         setOnline(true);
         if (res.json.epochChanged) {
           return fetchState().then(function (r2) {
             if (r2.status === 200) {
-              if (token && !r2.json.authenticated) { if (onAuthLost) onAuthLost(); return; }
+              if (r2.sentToken && r2.sentToken === token && !r2.json.authenticated) { if (onAuthLost) onAuthLost(); return; }
               notify({ full: true });
             }
           });
         }
         var applied = applyChanges(res.json);
         watermark = res.json.serverTime || watermark;
-        if (token && !res.json.authenticated) { handleAuthLost(); return; }
+        if (res.sentToken && !res.json.authenticated) { handleAuthLost(); return; }
         if (applied.changed) notify({ scoresChanged: applied.scoresChanged });
       } else if (res.status === 503) {
         mode = 'cloud-unsetup';
@@ -954,7 +977,7 @@
       if (!isCloud()) return resolved(Storage.importDataset(data));
       return api('/import', { method: 'POST', body: { dataset: data } }).then(function (res) {
         if (res.status !== 200) return { ok: false, error: errText(res, 'Import failed.') };
-        token = null; tokenUserId = null;
+        token = null; tokenUserId = null; authGen++;
         try {
           sessionStorage.removeItem('cricket_cloud_token');
           sessionStorage.removeItem('cricket_cloud_user');
@@ -966,7 +989,7 @@
       if (!isCloud()) { Storage.factoryReset(); return resolved({ ok: true }); }
       return api('/reset', { method: 'POST', body: { confirm: 'RESET' } }).then(function (res) {
         if (res.status !== 200) return { ok: false, error: errText(res, 'Reset failed.') };
-        token = null; tokenUserId = null;
+        token = null; tokenUserId = null; authGen++;
         try {
           sessionStorage.removeItem('cricket_cloud_token');
           sessionStorage.removeItem('cricket_cloud_user');
@@ -996,21 +1019,26 @@
     },
     login: function (username, password) {
       if (!isCloud()) return resolved(AuthLocal.login(username, password));
+      var gen = authGen;
       return api('/auth/login', { method: 'POST', body: { username: username, password: password }, allow401: true })
         .then(function (res) {
           if (res.status !== 200) return { ok: false, error: errText(res, 'Login failed.') };
+          if (gen !== authGen) return { ok: false, error: 'Session changed — please log in again.' };
           token = res.json.token;
           tokenUserId = res.json.user.id;
           try {
             sessionStorage.setItem('cricket_cloud_token', token);
             sessionStorage.setItem('cricket_cloud_user', tokenUserId);
           } catch (e) {}
-          return fetchState().then(function () { return { ok: true, user: res.json.user }; });
+          return fetchState().then(function () {
+            if (token !== res.json.token) return { ok: false, error: 'Session changed — please log in again.' };
+            return { ok: true, user: res.json.user };
+          });
         }).catch(function () { return { ok: false, error: 'Cannot reach the server. Check your connection.' }; });
     },
     logout: function () {
       if (!isCloud()) { AuthLocal.logout(); return resolved({ ok: true }); }
-      token = null; tokenUserId = null;
+      token = null; tokenUserId = null; authGen++;
       try {
         sessionStorage.removeItem('cricket_cloud_token');
         sessionStorage.removeItem('cricket_cloud_user');

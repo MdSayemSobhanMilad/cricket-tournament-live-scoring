@@ -7,9 +7,9 @@
 | Project | Cricket Tournament & Live Scoring — vanilla-JS web app with optional Vercel cloud backend |
 | Author / Owner | Md Sayem Sobhan Milad |
 | Repository | https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring |
-| Document version | 2.0.2 |
+| Document version | 2.0.3 |
 | Date | 7 December 2026 |
-| Application version | v8.2 (v8 cloud mode + grouped API functions and watermark hardening; v8.1 single-function packaging superseded — see FR-API-15) |
+| Application version | v8.2.1 (v8.2 grouped API functions and watermark hardening + session-race fix — see FR-API-03/15; v8.1 single-function packaging superseded) |
 | Technology | Plain HTML5, CSS3, vanilla JavaScript (ES5-style, UMD modules); no frontend frameworks, no build tools, no external/CDN resources. Cloud mode adds plain Node.js Vercel serverless functions (`api/`) |
 | Data storage | Cloud mode: Neon Postgres (JSONB documents) via Vercel; Local mode: browser `localStorage` (session in `sessionStorage`) |
 | Deployment | Vercel (static frontend + `api/` functions) with Neon Serverless Postgres via the Vercel Marketplace integration |
@@ -86,7 +86,7 @@ Out of scope: payments, messaging, ball-tracking/video features, and push-based 
 1. Project repository: https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring
 2. `README.md` in the repository (run instructions, schema, permission matrix).
 3. Source modules: `js/scoring.js`, `js/points.js`, `js/settings.js`, `js/stats.js`, `js/storage.js`, `js/auth.js`, `js/permissions.js`, `js/scrollkeeper.js`, `js/pdf.js`, `js/config.js`, `js/backend.js`, `js/app.js`; cloud API: nine grouped entry files (`api/[action].js`, `api/auth/[action].js`, `api/tournaments/[id].js`, `api/tournaments/[id]/assignments.js`, `api/tournaments/[id]/assignments/[userId].js`, `api/matches/[id].js`, `api/matches/[id]/reset-score.js`, `api/scores/[matchId].js`, `api/users/[id].js`) delegating to `api/_lib/dispatch.js`, plus `api/_lib/db.js`, `api/_lib/auth.js`, `api/_lib/handlers.js`, `api/_lib/http.js`.
-4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js`, `tests/api.test.js` (222 automated tests).
+4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js`, `tests/api.test.js`, `tests/backend-race.test.js` (230 automated tests).
 5. Vercel documentation (serverless functions, environment variables) and Neon documentation (`@neondatabase/serverless` driver, Vercel Marketplace integration).
 
 ### 1.5 Document Conventions
@@ -356,7 +356,7 @@ Permission hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewe
 
 - **FR-API-01 (mode detection)** — On load over HTTP(S), the app shall probe `GET /api/health` (1.5 s timeout). Success selects cloud mode; `file://` or probe failure selects local mode with unchanged behavior. The footer shall show a mode badge ("☁ Cloud (Vercel)" / "Local (this device)"; "setup needed" / "reconnecting…" variants in cloud mode). If the API is reachable but the database is uninitialized, the app shall show setup instructions with a Retry action instead of the app.
 - **FR-API-02 (setup)** — `POST|GET /api/setup` guarded by `SETUP_TOKEN` (header `x-setup-token` or `?token=`) shall create the schema and seed the admin account (`admin`/`admin123`, bcrypt-hashed) and global settings. Setup shall be idempotent (safe to call twice; existing data untouched). Non-setup endpoints shall return `503 {error:'not-setup'}` until setup has run. `GET /api/health` shall report `{ok, mode:'cloud', serverTime, setup}`.
-- **FR-API-03 (auth)** — `POST /api/auth/login` shall verify credentials server-side (bcrypt; legacy local FNV hashes from imported data verify once and are transparently upgraded to bcrypt) and return a JWT (24 h) plus the public user record. `GET /api/auth/me` and `POST /api/auth/change-password` shall require a valid Bearer token. Deactivated accounts shall be rejected. The JWT shall embed the dataset epoch; import and factory reset bump the epoch so previously issued tokens stop working. Clients store the token in `sessionStorage`; a 401 response logs the client out to the login view.
+- **FR-API-03 (auth)** — `POST /api/auth/login` shall verify credentials server-side (bcrypt; legacy local FNV hashes from imported data verify once and are transparently upgraded to bcrypt) and return a JWT (24 h) plus the public user record. `GET /api/auth/me` and `POST /api/auth/change-password` shall require a valid Bearer token. Deactivated accounts shall be rejected. The JWT shall embed the dataset epoch; import and factory reset bump the epoch so previously issued tokens stop working. Clients store the token in `sessionStorage`; a 401 response logs the client out to the login view. Session-race guard (v8.2.1): every client request captures the token it was sent with, and auth-loss signals (401, `authenticated:false` on state/changes) shall be honored only when that sent token is still the current token. A slow response sent before login (e.g. during a database cold start) resolving after login shall not clear the fresh session: stale state responses are discarded and refetched under the current token, stale changes payloads are dropped (the next poll resyncs), and a login resolving after a logout shall not resurrect the session. Genuine expiry (request sent with the current token rejected) still logs the client out.
 - **FR-API-04 (bootstrap)** — `GET /api/state` shall return global settings, the tournaments and matches visible to the caller (public ones for anonymous callers; private ones only for owner/assignees/admin), a score index (`matchId → {version, updatedAt, updatedBy}`) plus full score data for live matches (and matches with redo stacks), users-lite for logged-in callers (empty for public), display-name hints, `serverTime`, `epoch`, and — for admins only — the latest 200 activity entries. Completed scorecards shall be lazy-loaded via `GET /api/scores/:matchId` (view-permission checked; 404 for missing or non-visible).
 - **FR-API-05 (live sync)** — Clients shall poll `GET /api/changes?since=<ISO>&epoch=<n>` every ~2.5 s. The response shall contain tournaments/matches/scores/settings changed at or after the watermark, deletion tombstones, visibility reconciliation (`visibleTournamentIds`), and `serverTime`. An epoch mismatch shall trigger a full `/api/state` refetch. Watermark handling shall be robust: the server canonicalizes `since` to an ISO timestamp before any database comparison, and a missing, malformed, or zero watermark (`since=0`) shall yield a valid full-sync payload (epoch watermark), never a 500 — client input must not be able to fail the timestamptz comparison. Remote updates shall re-render preserving scroll and shall not clobber an open modal (deferred until it closes); a remote score change on the scoring route shall reset transient pad picks and notify the scorer.
 - **FR-API-06 (server authorization)** — Every mutation endpoint shall re-check permission server-side using the same `js/permissions.js` `can()`/`canManageAssignment()` logic as the client, with the caller's identity taken from the JWT. Private tournaments shall be invisible (404) to unauthorized callers on every endpoint.
@@ -540,7 +540,7 @@ Hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewer > Public*
 
 ## 9. Verification & Validation
 
-Automated Node test suites (run: `npm test`, or `node tests/<suite>.test.js` individually), 222 tests total, all passing at v8.2:
+Automated Node test suites (run: `npm test`, or `node tests/<suite>.test.js` individually), 230 tests total, all passing at v8.2.1:
 
 | Suite | Tests | Coverage |
 |---|---|---|
@@ -550,6 +550,7 @@ Automated Node test suites (run: `npm test`, or `node tests/<suite>.test.js` ind
 | `tests/scroll.test.js` | 5 | Scroll save/restore round-trip, route-key preservation logic |
 | `tests/pdf.test.js` | 7 | PDF structure and xref offsets, content/footers, multi-page pagination, WinAnsi sanitization, model assembly, filenames |
 | `tests/api.test.js` | 147 | Cloud handlers vs in-memory DB: setup idempotency + token guard, login (ok/bad/deactivated), JWT requirement + epoch invalidation after reset/import, user management + delete reference-stripping, assignments (co-organizer cannot grant co-owner, owner protected, self-removal, assignments-via-PUT rejected, stale PUT 409), match diff-authorization (edit/setup/score/award/scorers groups, standalone squad lock, tournament move, status transitions), score version conflicts (409 + retry, redo round-trip, completed lock, organizer-only MoM), state/changes watermarks + tombstones + epoch refetch, private-tournament visibility, delete permissions + cascades (incl. co-owner), export/import round-trip, legacy FNV password upgrade to bcrypt, activity logging, factory reset reseeding; grouped-entry routing simulation (Vercel `req.query` params: login/me/change-password, nested assignment params, encoded ids, 404/405); watermark robustness regression (`since=0`/malformed/missing → 200; fake-SQL Neon binding checks for canonical ISO + `::timestamptz` casts) |
+| `tests/backend-race.test.js` | 8 | Cloud session race (FR-API-03 guard): stale public state/changes/401 resolving after login leave the session intact (token, currentUser, private data); genuine expiry with the current token still fires authLost; superseded-token 401 ignored; login resolving after logout discarded. Deterministic deferred-fetch harness over the real `js/backend.js` |
 
 Integration verification at v8 (beyond the unit suites): (a) an HTTP smoke test driving the real Vercel route modules over HTTP against the in-memory DB — health/setup gating, login, tournament + assignments, match start, two scorers racing (stale write 409 → refetch → recompute → no ball lost), public state, changes watermark, finish lock, export, lazy completed-score fetch (25/25 checks); (b) a two-device jsdom test loading the real frontend against the real API — cloud detection + badge, UI login/tournament/bulk-players/fixtures/setup/start, scoring, a second public device seeing the live score and polling updates, a second scorer's stale ball refused without loss or double-count, fresh ball applied, cross-device undo visibility (18/18 checks); (c) a local-mode jsdom test confirming unchanged local behavior (12/12 checks). Earlier jsdom smoke tests covered the v6 flows (standalone creation → players → setup → scoring → swap/undo → delete-match prominence and cascades).
 
@@ -627,11 +628,11 @@ api/_lib/db.js              Neon + in-memory data layer (JSONB, versions, tombst
 api/_lib/auth.js            bcrypt/JWT auth with epoch invalidation
 api/_lib/handlers.js        Endpoint logic with server-side permission re-checks
 api/_lib/http.js            HTTP adapter (auth, body parsing, setup guard)
-tests/*.test.js             222 Node tests (6 suites)
+tests/*.test.js             230 Node tests (7 suites)
 package.json                API dependencies + npm test
 vercel.json                 Vercel function config + no-store API headers
 docs/SRS.md                 This document
 README.md                   Run/deploy guide, schema, matrix, limitations
 ```
 
-*End of SRS v2.0.2.*
+*End of SRS v2.0.3.*
