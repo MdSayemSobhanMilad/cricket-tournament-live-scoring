@@ -893,5 +893,158 @@ test('standalone: delete cascades score + redo; import/export tolerate tournamen
   eq(Storage.redoCount(m.id), 0, 'redo removed');
 });
 
+
+/* ---------------- Co-owner role (full owner parity) ---------------- */
+
+function coOwnerSetup() {
+  resetStubs();
+  Storage.seedIfNeeded();
+  const admin = Storage.loadUsers()[0];
+  const mk = (id, username, displayName) => ({ id, username, displayName,
+    passwordHash: Storage.hashPassword('x'), role: 'user', active: true, createdAt: '2026-01-01T00:00:00.000Z' });
+  const owner = mk('u_owner', 'owner', 'Owner');
+  const coowner = mk('u_coowner', 'coowner', 'Co Owner');
+  const coorg = mk('u_coorg', 'coorg', 'Co Org');
+  const scorer = mk('u_scorer', 'scorer', 'Scorer');
+  const viewer = mk('u_viewer', 'viewer', 'Viewer');
+  const plain = mk('u_plain', 'plain', 'Plain');
+  const target = mk('u_target', 'target', 'Target');
+  Storage.saveUsers([admin, owner, coowner, coorg, scorer, viewer, plain, target]);
+  const players = ['a1', 'a2', 'a3'].map(id => ({ id, name: id.toUpperCase(), teamId: 'A', role: '' }))
+    .concat(['b1', 'b2', 'b3'].map(id => ({ id, name: id.toUpperCase(), teamId: 'B', role: '' })));
+  Storage.saveTournaments([{ id: 't1', name: 'Private Cup', format: 'Custom', visibility: 'private', status: 'ongoing',
+    ownerId: 'u_owner', settings: {}, teams: [{ id: 'A', name: 'Alpha' }, { id: 'B', name: 'Beta' }],
+    players, assignments: [
+      { userId: 'u_coowner', role: 'co-owner' },
+      { userId: 'u_coorg', role: 'co-organizer' },
+      { userId: 'u_scorer', role: 'scorer' },
+      { userId: 'u_viewer', role: 'viewer' }
+    ], startDate: '', endDate: '',
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }]);
+  Storage.saveMatches([{ id: 'm1', tournamentId: 't1', teamAId: 'A', teamBId: 'B', venue: '', date: '2026-01-02',
+    overs: null, status: 'upcoming', toss: { winnerTeamId: null, decision: null }, playingXI: {},
+    battingFirstTeamId: null, scorers: [], settings: {}, result: null,
+    createdAt: '2026-01-01T00:00:00.000Z', updatedAt: '2026-01-01T00:00:00.000Z' }]);
+  return { admin, owner, coowner, coorg, scorer, viewer, plain, target,
+    t: () => Storage.getTournament('t1'), m: () => Storage.getMatch('m1') };
+}
+
+test('co-owner: full owner parity across every tournament-scoped action', () => {
+  const { owner, coowner, plain, t, m } = coOwnerSetup();
+  const P = global.Permissions;
+  eq(P.tournamentRole(coowner, t()), 'co-owner', 'role resolves');
+  eq(P.roleLabel(coowner, t()), 'Co-owner', 'co-owner label');
+  eq(P.roleLabel(owner, t()), 'Owner (creator)', 'owner label');
+  eq(P.isOwnerLevel(coowner, t()), true, 'owner level');
+  const tActions = ['tournament.view', 'tournament.edit', 'tournament.settings', 'team.manage',
+    'player.manage', 'fixtures.generate', 'match.create', 'tournament.assign', 'tournament.export',
+    'tournament.delete'];
+  tActions.forEach(a => eq(P.can(a, { tournament: t() }, coowner), true, 'co-owner can ' + a));
+  const mActions = ['match.view', 'match.edit', 'match.setup', 'match.score', 'match.delete',
+    'score.reset', 'match.award', 'match.assignScorer'];
+  mActions.forEach(a => eq(P.can(a, { match: m(), tournament: t() }, coowner), true, 'co-owner can ' + a));
+  eq(P.canViewTournament(coowner, t()), true, 'private tournament visible to co-owner');
+  eq(P.canViewTournament(plain, t()), false, 'private tournament hidden from plain user');
+  ok(Storage.exportTournament('t1'), 'co-owner export path produces data');
+});
+
+test('co-owner: assignment management — add, promote scorer to co-owner, remove; log names roles', () => {
+  const { coowner, scorer, target, t } = coOwnerSetup();
+  const P = global.Permissions;
+  let r = Storage.setTournamentAssignment('t1', coowner, 'u_target', 'scorer');
+  eq(r.ok, true, 'co-owner adds scorer');
+  r = Storage.setTournamentAssignment('t1', coowner, 'u_target', 'co-organizer');
+  eq(r.ok, true, 'co-owner changes role');
+  eq(r.previousRole, 'scorer', 'previous role reported');
+  r = Storage.setTournamentAssignment('t1', coowner, 'u_scorer', 'co-owner');
+  eq(r.ok, true, 'co-owner promotes scorer to co-owner');
+  eq(P.can('tournament.delete', { tournament: t() }, scorer), true, 'promoted scorer now has owner parity');
+  r = Storage.removeTournamentAssignment('t1', coowner, 'u_target');
+  eq(r.ok, true, 'co-owner removes assignment');
+  eq(t().assignments.some(a => a.userId === 'u_target'), false, 'assignment gone');
+  const log = Storage.loadActivity().map(a => a.details).join(' | ');
+  ok(log.indexOf('Target as Scorer') !== -1, 'add logged with role');
+  ok(log.indexOf('from Scorer to Co-organizer') !== -1, 'role change logged');
+  ok(log.indexOf('Scorer role changed from Scorer to Co-owner') !== -1, 'promotion logged');
+  ok(log.indexOf('Target removed as Co-organizer') !== -1, 'removal logged with role');
+});
+
+test('co-owner: original owner can never be removed or demoted via assignments', () => {
+  const { admin, owner, coowner, coorg, t } = coOwnerSetup();
+  const P = global.Permissions;
+  eq(Storage.setTournamentAssignment('t1', coowner, 'u_owner', 'viewer').reason, 'owner-protected', 'co-owner cannot demote owner');
+  eq(Storage.removeTournamentAssignment('t1', coowner, 'u_owner').reason, 'owner-protected', 'co-owner cannot remove owner');
+  eq(Storage.setTournamentAssignment('t1', admin, 'u_owner', 'co-owner').reason, 'owner-protected', 'owner is not an assignment row even for admin');
+  eq(P.canManageAssignment(coowner, t(), 'u_owner', null).ok, false, 'canManageAssignment rejects owner target');
+  eq(t().ownerId, 'u_owner', 'owner unchanged');
+  eq(t().assignments.some(a => a.userId === 'u_owner'), false, 'owner never became an assignment');
+  eq(P.can('tournament.delete', { tournament: t() }, owner), true, 'owner keeps delete');
+  // Co-organizer cannot grant or touch the Co-owner role.
+  eq(Storage.setTournamentAssignment('t1', coorg, 'u_target', 'co-owner').reason, 'owner-level-required', 'co-organizer cannot grant co-owner');
+  eq(Storage.removeTournamentAssignment('t1', coorg, 'u_coowner').reason, 'owner-level-required', 'co-organizer cannot remove co-owner');
+  eq(Storage.setTournamentAssignment('t1', coorg, 'u_target', 'scorer').ok, true, 'co-organizer can still assign scorers');
+});
+
+test('co-owner: storage guards — undo/redo, reset, delete tournament; co-organizer limits unchanged', () => {
+  const { coowner, coorg, scorer, viewer, t, m } = coOwnerSetup();
+  const P = global.Permissions;
+  // Spot-check unchanged roles.
+  eq(P.can('tournament.delete', { tournament: t() }, coorg), false, 'co-organizer still cannot delete tournament');
+  eq(P.can('tournament.edit', { tournament: t() }, coorg), true, 'co-organizer can edit');
+  eq(P.can('match.score', { match: m(), tournament: t() }, scorer), true, 'scorer can score');
+  eq(P.can('tournament.edit', { tournament: t() }, scorer), false, 'scorer cannot edit');
+  eq(P.can('match.delete', { match: m(), tournament: t() }, scorer), false, 'scorer cannot delete match');
+  eq(P.can('match.view', { match: m(), tournament: t() }, viewer), true, 'viewer can view private match');
+  eq(P.can('match.score', { match: m(), tournament: t() }, viewer), false, 'viewer cannot score');
+  // Live match: co-owner undo/redo + reset through storage guards.
+  const mm = m();
+  mm.status = 'live';
+  mm.playingXI = { A: ['a1', 'a2', 'a3'], B: ['b1', 'b2', 'b3'] };
+  mm.battingFirstTeamId = 'A';
+  Storage.saveMatch(mm);
+  const score = Storage.newScoreRecord('m1');
+  score.innings = [{ battingTeamId: 'A', bowlingTeamId: 'B', battingOrder: ['a1', 'a2', 'a3'],
+    bowlingXI: ['b1', 'b2', 'b3'], openingStrikerId: 'a1', openingNonStrikerId: 'a2',
+    openingBowlerId: 'b3', target: null, balls: [] }];
+  score.currentInnings = 0; score.status = 'live';
+  Storage.saveScore(score, 'u_coowner');
+  Storage.appendBall('m1', { batRuns: 1, extraType: null, extraRuns: 0, wicket: null,
+    bowlerId: 'b3', strikerId: 'a1', nonStrikerId: 'a2' }, 'u_coowner');
+  eq(Storage.undoLastBall('m1', coowner).ok, true, 'co-owner can undo');
+  eq(Storage.redoLastBall('m1', coowner).ok, true, 'co-owner can redo');
+  eq(Storage.resetScoreAs('m1', scorer).reason, 'not-allowed', 'scorer cannot reset score');
+  eq(Storage.resetScoreAs('m1', coowner).ok, true, 'co-owner can reset score');
+  eq(Storage.getMatch('m1').status, 'upcoming', 'match back to upcoming');
+  eq(Storage.deleteTournamentAs('t1', coorg).reason, 'not-allowed', 'co-organizer delete rejected at storage guard');
+  eq(Storage.deleteTournamentAs('t1', coowner).ok, true, 'co-owner delete passes storage guard');
+  eq(Storage.getTournament('t1'), null, 'tournament deleted by co-owner');
+  eq(Storage.getMatch('m1'), null, 'matches cascaded');
+});
+
+test('co-owner: self-removal works and immediately loses access; scorer can leave too', () => {
+  const { coowner, scorer, t } = coOwnerSetup();
+  const P = global.Permissions;
+  eq(Storage.removeTournamentAssignment('t1', scorer, 'u_scorer').ok, true, 'scorer can leave');
+  eq(P.can('match.score', { match: Storage.getMatch('m1'), tournament: t() }, scorer), false, 'scorer lost scoring access');
+  eq(Storage.removeTournamentAssignment('t1', coowner, 'u_coowner').ok, true, 'co-owner can leave');
+  eq(P.tournamentRole(coowner, t()), null, 'co-owner role gone');
+  eq(P.can('tournament.view', { tournament: t() }, coowner), false, 'private access lost immediately');
+  eq(P.can('tournament.delete', { tournament: t() }, coowner), false, 'delete access lost');
+  ok(Storage.loadActivity().some(a => a.details.indexOf('left the tournament (was Co-owner)') !== -1), 'leave logged with role');
+  eq(Storage.removeTournamentAssignment('t1', coowner, 'u_coowner').reason, 'not-assigned', 'double leave rejected');
+});
+
+test('co-owner: scorer cannot self-promote; unknown roles grant nothing', () => {
+  const { scorer, plain, t } = coOwnerSetup();
+  const P = global.Permissions;
+  eq(Storage.setTournamentAssignment('t1', scorer, 'u_scorer', 'co-owner').ok, false, 'scorer cannot self-promote');
+  eq(P.tournamentRole(scorer, t()), 'scorer', 'still scorer');
+  const tt = t();
+  tt.assignments.push({ userId: 'u_plain', role: 'superuser' });
+  Storage.saveTournament(tt);
+  eq(P.tournamentRole(plain, Storage.getTournament('t1')), null, 'unknown role normalizes to no role');
+  eq(P.can('tournament.edit', { tournament: Storage.getTournament('t1') }, plain), false, 'unknown role grants nothing');
+});
+
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);

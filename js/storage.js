@@ -7,7 +7,7 @@
  *                          status:'draft'|'ongoing'|'completed'|'archived', ownerId,
  *                          settings:{...overrides}, teams:[{id,name}],
  *                          players:[{id,name,teamId,role}],
- *                          assignments:[{userId, role:'co-organizer'|'scorer'|'viewer'}],
+ *                          assignments:[{userId, role:'co-owner'|'co-organizer'|'scorer'|'viewer'}],
  *                          startDate, endDate, createdAt, updatedAt}]
  *   cricket_matches      [{id, tournamentId (null = standalone), teamAId, teamBId (null = TBD), label?,
  *                          venue, date, overs (override or null),
@@ -131,6 +131,88 @@
     saveMatches(loadMatches().filter(function (m) { return m.id !== id; }));
     localStorage.removeItem(scoreKey(id));
     clearRedo(id);
+  }
+  // Permission-guarded tournament delete (owner / co-owner / admin via
+  // can('tournament.delete')). The UI's typed-name confirmation happens
+  // before this is called; deleteTournament() above stays the raw cascade.
+  function deleteTournamentAs(id, actor) {
+    var t = getTournament(id);
+    if (!t) return { ok: false, reason: 'tournament-not-found' };
+    if (global.Permissions && !global.Permissions.can('tournament.delete', { tournament: t }, actor || null)) {
+      return { ok: false, reason: 'not-allowed' };
+    }
+    deleteTournament(id);
+    return { ok: true };
+  }
+  // Permission-guarded score reset (organizer-level via can('score.reset')).
+  function resetScoreAs(matchId, actor) {
+    var m = getMatch(matchId);
+    if (!m) return { ok: false, reason: 'match-not-found' };
+    var t = getTournament(m.tournamentId);
+    if (global.Permissions && !global.Permissions.can('score.reset', { match: m, tournament: t }, actor || null)) {
+      return { ok: false, reason: 'not-allowed' };
+    }
+    return { ok: true, match: resetScore(matchId) };
+  }
+
+  /* ---------------- Tournament assignments ----------------
+   * setTournamentAssignment(tournamentId, actor, targetUserId, role)
+   * adds or changes an assignment; role null removes it.
+   * removeTournamentAssignment(...) is the removal shorthand.
+   * Guards (Permissions.canManageAssignment): the original owner can
+   * never be targeted; any assignee may remove their own assignment
+   * (leave); otherwise tournament.assign is required, and granting /
+   * changing / removing the Co-owner role is owner-level only.
+   * Every successful change writes an activity-log entry naming the
+   * role. Returns {ok:true, changed, previousRole, role, tournament}
+   * or {ok:false, reason}.
+   */
+  function assignmentUserLabel(userId) {
+    var u = loadUsers().filter(function (x) { return x.id === userId; })[0];
+    return u ? (u.displayName || u.username) : userId;
+  }
+  function setTournamentAssignment(tournamentId, actor, targetUserId, role) {
+    var t = getTournament(tournamentId);
+    if (!t) return { ok: false, reason: 'tournament-not-found' };
+    if (targetUserId === t.ownerId) return { ok: false, reason: 'owner-protected' };
+    var target = loadUsers().filter(function (u) { return u.id === targetUserId; })[0];
+    if (!target) return { ok: false, reason: 'user-not-found' };
+    if (role != null && !target.active) return { ok: false, reason: 'user-inactive' };
+    if (global.Permissions && global.Permissions.canManageAssignment) {
+      var check = global.Permissions.canManageAssignment(actor || null, t, targetUserId, role);
+      if (!check.ok) return check;
+    } else if (!actor) {
+      return { ok: false, reason: 'not-allowed' };
+    }
+    t.assignments = t.assignments || [];
+    var idx = t.assignments.findIndex(function (a) { return a.userId === targetUserId; });
+    var previousRole = idx === -1 ? null : t.assignments[idx].role;
+    var label = global.Permissions && global.Permissions.assignmentRoleLabel
+      ? global.Permissions.assignmentRoleLabel : function (r) { return r; };
+    if (role == null) {
+      if (idx === -1) return { ok: false, reason: 'not-assigned' };
+      t.assignments.splice(idx, 1);
+      saveTournament(t);
+      var selfLeave = actor && actor.id === targetUserId;
+      logActivity(actor ? actor.id : null, 'tournament.unassign',
+        t.name + ': ' + assignmentUserLabel(targetUserId) +
+        (selfLeave ? ' left the tournament (was ' : ' removed as ') + label(previousRole) + ')');
+      return { ok: true, changed: true, previousRole: previousRole, role: null, tournament: t };
+    }
+    if (idx !== -1 && t.assignments[idx].role === role) {
+      return { ok: true, changed: false, previousRole: previousRole, role: role, tournament: t };
+    }
+    if (idx === -1) t.assignments.push({ userId: targetUserId, role: role });
+    else t.assignments[idx].role = role;
+    saveTournament(t);
+    logActivity(actor ? actor.id : null, 'tournament.assign',
+      t.name + ': ' + assignmentUserLabel(targetUserId) +
+      (idx === -1 ? ' as ' + label(role)
+        : ' role changed from ' + label(previousRole) + ' to ' + label(role)));
+    return { ok: true, changed: true, previousRole: previousRole, role: role, tournament: t };
+  }
+  function removeTournamentAssignment(tournamentId, actor, targetUserId) {
+    return setTournamentAssignment(tournamentId, actor, targetUserId, null);
   }
   // Clear a match's score record and return it to 'upcoming'. Toss, playing
   // XIs and batting-first choice are kept so the match can be re-scored
@@ -653,6 +735,8 @@
     loadActivity: loadActivity, logActivity: logActivity, loadMeta: loadMeta, saveMeta: saveMeta,
     getTournament: getTournament, getMatch: getMatch, saveTournament: saveTournament, saveMatch: saveMatch,
     deleteTournament: deleteTournament, deleteMatch: deleteMatch, resetScore: resetScore,
+    deleteTournamentAs: deleteTournamentAs, resetScoreAs: resetScoreAs,
+    setTournamentAssignment: setTournamentAssignment, removeTournamentAssignment: removeTournamentAssignment,
     loadScore: loadScore, saveScore: saveScore, newScoreRecord: newScoreRecord,
     ballCount: ballCount, eventCount: eventCount, undoLastBall: undoLastBall,
     loadRedo: loadRedo, saveRedo: saveRedo, clearRedo: clearRedo, redoCount: redoCount,

@@ -2,7 +2,7 @@
  * settings.js — Configurable rules with three-level inheritance:
  *
  *   Global (cricket_settings, admin-editable)
- *     -> Tournament overrides (tournament.settings, owner/co-organizer)
+ *     -> Tournament overrides (tournament.settings, owner/co-owner/co-organizer)
  *       -> Match overrides (match.settings; only match-allowed keys)
  *
  * resolveSettings() returns effective values AND the source level of each

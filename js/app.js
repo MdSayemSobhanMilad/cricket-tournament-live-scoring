@@ -134,7 +134,8 @@
       scoreCount + ' score record(s). This cannot be undone.',
       t.name, 'Delete tournament', function () {
         if (!can('tournament.delete', { tournament: t })) return toast('Not allowed.', 'error');
-        Storage.deleteTournament(t.id);
+        var res = Storage.deleteTournamentAs(t.id, user());
+        if (!res.ok) return toast('Not allowed.', 'error');
         Storage.logActivity(user().id, 'tournament.delete', t.name + ' (' + ms.length + ' matches)');
         toast('Tournament deleted.'); navigate('#/tournaments'); render();
       });
@@ -157,7 +158,8 @@
       'Clear all scoring for "' + matchTitle(t, m) + '"? The match returns to upcoming — toss and playing XIs are kept, any result is removed. This cannot be undone.',
       'Reset score', function () {
         if (!can('score.reset', { match: m, tournament: t })) return toast('Not allowed.', 'error');
-        Storage.resetScore(m.id);
+        var res = Storage.resetScoreAs(m.id, user());
+        if (!res.ok) return toast('Not allowed.', 'error');
         Storage.logActivity(user().id, 'score.reset', matchTitle(t, m));
         toast('Score reset — match is upcoming again.'); if (after) after(); else render();
       });
@@ -481,8 +483,11 @@
   function tournamentCard(t) {
     var matches = matchesOf(t.id);
     var live = matches.filter(function (m) { return m.status === 'live'; }).length;
+    var myRole = Permissions.tournamentRole(user(), t);
+    var roleBadge = myRole === 'co-owner' ? ' <span class="badge">Co-owner</span>'
+      : (myRole === 'owner' ? ' <span class="badge">Owner (creator)</span>' : '');
     return '<div class="card"><div class="row spread"><strong><a href="#/tournament/' + t.id + '">' + esc(t.name) + '</a></strong>' +
-      statusBadge(t.status) + '</div>' +
+      statusBadge(t.status) + '</div>' + roleBadge +
       '<div class="small muted">' + esc(t.format) + ' · ' + (t.teams || []).length + ' teams · ' + matches.length + ' matches' +
       (live ? ' · <span style="color:var(--live);font-weight:700">' + live + ' live</span>' : '') +
       ' · ' + esc(t.visibility) + '</div>' +
@@ -621,7 +626,10 @@
       toast('Status updated.'); render();
     };
     var be = $('#btn-export-t');
-    if (be) be.onclick = function () { downloadJSON('tournament-' + t.id + '.json', Storage.exportTournament(t.id)); toast('Tournament exported.'); };
+    if (be) be.onclick = function () {
+      if (!can('tournament.export', { tournament: t })) return toast('Not allowed.', 'error');
+      downloadJSON('tournament-' + t.id + '.json', Storage.exportTournament(t.id)); toast('Tournament exported.');
+    };
     var bc = $('#btn-clone');
     if (bc) bc.onclick = function () { cloneTournamentModal(t); };
     var bdt = $('#btn-delete-t');
@@ -636,6 +644,7 @@
       '<button class="btn btn-primary" id="clone-ok">Clone</button></div>');
     $('#clone-cancel').onclick = closeModal;
     $('#clone-ok').onclick = function () {
+      if (!can('tournament.edit', { tournament: t }) || !can('tournament.create')) return toast('Not allowed.', 'error');
       var copyTeams = $('#clone-teams').checked;
       var nt = { id: Storage.uid('t'), name: $('#clone-name').value.trim() || (t.name + ' (copy)'),
         format: t.format, visibility: t.visibility, status: 'draft', ownerId: user().id,
@@ -1031,7 +1040,7 @@
     var canEdit = can('tournament.settings', { tournament: t });
     var html = '<div class="card"><h2>Tournament settings</h2>' +
       '<p class="small muted">Values inherit Global → Tournament → Match. Badges show where each effective value comes from. ' +
-      (canEdit ? 'Use Set to override at tournament level, Reset to go back to the global value.' : 'Only the owner, co-organizers, or an admin can change these.') + '</p>' +
+      (canEdit ? 'Use Set to override at tournament level, Reset to go back to the global value.' : 'Only the owner, co-owners, co-organizers, or an admin can change these.') + '</p>' +
       settingsEditorHTML('tournament', t, null) + '</div>';
     if (can('tournament.delete', { tournament: t })) {
       var ms = matchesOf(t.id);
@@ -1049,51 +1058,99 @@
   }
 
   function tabAssignments(body, t) {
+    var me = user();
     var canAssign = can('tournament.assign', { tournament: t });
+    var ownerLevel = Permissions.isOwnerLevel(me, t);
     var users = Storage.loadUsers();
-    var html = '<div class="card"><h2>Assigned to</h2>' +
-      '<p class="small muted">Owner: <strong>' + esc(userName(t.ownerId)) + '</strong> (automatic). ' +
-      'Co-organizers can edit and assign scorers; scorers can score any match; viewers can read private details. ' +
-      'Only existing (admin-created) users can be assigned.</p>';
-    if (!(t.assignments || []).length) html += '<div class="empty">No assignments yet.</div>';
-    else {
-      html += '<div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th class="no-print"></th></tr></thead><tbody>';
-      t.assignments.forEach(function (a) {
-        html += '<tr><td>' + esc(userName(a.userId)) + ' <span class="muted small">(' + esc((Auth.findUser(a.userId) || {}).username || '') + ')</span></td>' +
-          '<td><span class="badge">' + esc(a.role) + '</span></td>' +
-          '<td class="no-print">' + (canAssign ? '<button class="btn btn-sm btn-danger" data-unassign="' + a.userId + '">Remove</button>' : '') + '</td></tr>';
-      });
-      html += '</tbody></table></div>';
+    function roleOptions(selected) {
+      var roles = ownerLevel ? Permissions.ASSIGNMENT_ROLES : ['co-organizer', 'scorer', 'viewer'];
+      return roles.map(function (r) {
+        var label = r === 'co-owner' ? 'Co-owner — full owner access' : Permissions.assignmentRoleLabel(r);
+        return '<option value="' + r + '"' + (r === selected ? ' selected' : '') + '>' + esc(label) + '</option>';
+      }).join('');
     }
+    function reasonText(reason) {
+      if (reason === 'owner-protected') return 'The tournament owner (creator) cannot be removed or demoted.';
+      if (reason === 'owner-level-required') return 'Only the owner, a co-owner, or an admin can grant or change the Co-owner role.';
+      if (reason === 'user-not-found') return 'That user does not exist.';
+      if (reason === 'user-inactive') return 'That user account is deactivated.';
+      if (reason === 'not-assigned') return 'That user is not assigned.';
+      return 'Not allowed.';
+    }
+    var html = '<div class="card"><h2>Assigned to</h2>' +
+      '<p class="small muted">The <strong>Owner (creator)</strong> always keeps full control and cannot be removed or demoted. ' +
+      '<strong>Co-owners</strong> can do everything the owner can — score, edit, assign people, and delete the tournament. ' +
+      'Co-organizers can edit and assign scorers/viewers; scorers can score any match; viewers can read private details. ' +
+      'Only existing (admin-created) users can be assigned. Anyone assigned can leave the tournament.</p>';
+    html += '<div class="table-wrap"><table><thead><tr><th>User</th><th>Role</th><th class="no-print"></th></tr></thead><tbody>';
+    // Owner row pinned first, no controls.
+    html += '<tr><td>' + esc(userName(t.ownerId)) + ' <span class="muted small">(' + esc((Auth.findUser(t.ownerId) || {}).username || '') + ')</span></td>' +
+      '<td><span class="badge">Owner (creator)</span></td><td class="no-print"><span class="small muted">Creator</span></td></tr>';
+    (t.assignments || []).forEach(function (a) {
+      var canChange = Permissions.canManageAssignment(me, t, a.userId, a.role).ok && canAssign;
+      var canRemove = Permissions.canManageAssignment(me, t, a.userId, null).ok;
+      var isSelf = me && me.id === a.userId;
+      html += '<tr><td>' + esc(userName(a.userId)) + ' <span class="muted small">(' + esc((Auth.findUser(a.userId) || {}).username || '') + ')</span></td><td>' +
+        (canChange
+          ? '<select data-role-for="' + a.userId + '" style="width:auto">' + roleOptions(a.role) + '</select>'
+          : '<span class="badge">' + esc(Permissions.assignmentRoleLabel(a.role)) + '</span>') +
+        '</td><td class="no-print">' +
+        (canRemove ? '<button class="btn btn-sm btn-danger" data-unassign="' + a.userId + '">' + (isSelf ? 'Leave tournament' : 'Remove') + '</button>' : '') +
+        '</td></tr>';
+    });
+    html += '</tbody></table></div>';
+    if (!(t.assignments || []).length) html += '<div class="empty">No other assignments yet.</div>';
     if (canAssign) {
       var assignedIds = (t.assignments || []).map(function (a) { return a.userId; });
       var candidates = users.filter(function (u) { return u.active && u.id !== t.ownerId && assignedIds.indexOf(u.id) === -1; });
       html += '<h3>Add assignment</h3>' + (candidates.length
         ? '<form id="assign-form"><div class="row"><select id="assign-user" style="width:auto">' +
           candidates.map(function (u) { return '<option value="' + u.id + '">' + esc(u.displayName) + ' (' + esc(u.username) + ')</option>'; }).join('') +
-          '</select><select id="assign-role" style="width:auto"><option value="co-organizer">Co-organizer</option><option value="scorer">Scorer</option><option value="viewer">Viewer</option></select>' +
-          '<button class="btn btn-primary btn-sm" type="submit">Assign</button></div></form>'
+          '</select><select id="assign-role" style="width:auto">' + roleOptions('scorer') + '</select>' +
+          '<button class="btn btn-primary btn-sm" type="submit">Assign</button></div>' +
+          '<p class="small muted" id="assign-role-hint"></p></form>'
         : '<div class="empty">No unassigned users available. An admin can create users under Admin → Users.</div>');
     }
     html += '</div>';
     body.innerHTML = html;
+    function updateHint() {
+      var sel = $('#assign-role'), hint = $('#assign-role-hint');
+      if (!sel || !hint) return;
+      hint.textContent = sel.value === 'co-owner'
+        ? 'Co-owner — full owner access: can do everything the owner can, including deleting the tournament.'
+        : (sel.value === 'co-organizer' ? 'Co-organizer: can edit the tournament and assign scorers/viewers, but cannot delete the tournament.'
+          : (sel.value === 'scorer' ? 'Scorer: can score any match in this tournament.' : 'Viewer: read-only, including private tournament details.'));
+    }
+    var roleSel = $('#assign-role');
+    if (roleSel) { roleSel.onchange = updateHint; updateHint(); }
     var form = $('#assign-form');
     if (form) form.onsubmit = function (e) {
       e.preventDefault();
-      if (!canAssign) return toast('Not allowed.', 'error');
-      var uidSel = $('#assign-user').value;
-      if (!Auth.findUser(uidSel)) return toast('That user does not exist.', 'error');
-      t.assignments = t.assignments || [];
-      t.assignments.push({ userId: uidSel, role: $('#assign-role').value });
-      Storage.saveTournament(t);
-      Storage.logActivity(user().id, 'tournament.assign', t.name + ': ' + userName(uidSel) + ' as ' + $('#assign-role').value);
+      var res = Storage.setTournamentAssignment(t.id, me, $('#assign-user').value, $('#assign-role').value);
+      if (!res.ok) return toast(reasonText(res.reason), 'error');
       toast('Assigned.'); render();
     };
+    $all('[data-role-for]', body).forEach(function (sel) {
+      sel.onchange = function () {
+        var res = Storage.setTournamentAssignment(t.id, me, sel.getAttribute('data-role-for'), sel.value);
+        if (!res.ok) { toast(reasonText(res.reason), 'error'); render(); return; }
+        toast('Role updated.'); render();
+      };
+    });
     $all('[data-unassign]', body).forEach(function (btn) {
       btn.onclick = function () {
-        if (!canAssign) return toast('Not allowed.', 'error');
-        t.assignments = t.assignments.filter(function (a) { return a.userId !== btn.getAttribute('data-unassign'); });
-        Storage.saveTournament(t); toast('Assignment removed.'); render();
+        var targetId = btn.getAttribute('data-unassign');
+        var isSelf = me && me.id === targetId;
+        var doRemove = function () {
+          var res = Storage.removeTournamentAssignment(t.id, me, targetId);
+          if (!res.ok) return toast(reasonText(res.reason), 'error');
+          toast(isSelf ? 'You left the tournament.' : 'Assignment removed.');
+          if (isSelf && !can('tournament.view', { tournament: Storage.getTournament(t.id) })) navigate('#/tournaments');
+          render();
+        };
+        if (isSelf) {
+          confirmModal('Leave tournament?', 'You will immediately lose your access to "' + t.name + '".', 'Leave tournament', doRemove);
+        } else doRemove();
       };
     });
   }
@@ -1337,7 +1394,7 @@
     if (!canSetup) html += '<div class="empty">Only organizers and assigned scorers can set up this match. You can still view the scorecard.</div>';
     if (locked) html += '<div class="card"><strong>Locked:</strong> this match is ' + esc(m.status) + '. Setup can no longer change (admins excepted). ' +
       (m.status === 'completed'
-        ? 'The result is final, so undo/redo are locked — corrections need Reset score (admin/owner/co-organizer), then re-score.'
+        ? 'The result is final, so undo/redo are locked — corrections need Reset score (admin/owner/co-owner/co-organizer), then re-score.'
         : 'Scoring corrections use Undo/Redo on the scoring page (unlimited while live).') + '</div>';
     if (!m.teamAId || !m.teamBId) {
       html += '<div class="card"><strong>Teams TBD.</strong> Edit the match to fill in both teams before setup.' +
@@ -1727,7 +1784,7 @@
     if (m.result) html += '<div class="result-banner">🏆 ' + esc(m.result.text) + '</div>';
     html += momCardHTML(t, m);
     if (m.status === 'completed' && can('match.score', { match: m, tournament: t })) {
-      html += '<p class="small muted no-print">Undo/redo lock once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score above and re-score it.</p>';
+      html += '<p class="small muted no-print">Undo/redo lock once the result is final. To correct this match, an admin, owner, co-owner, or co-organizer can use Reset score above and re-score it.</p>';
     }
     if (!score || !score.innings.length) {
       html += '<div class="empty">This match has not started yet.' +
@@ -1833,7 +1890,7 @@
     }
     if (m.status === 'completed') {
       app.innerHTML = '<div class="empty"><h2>Match completed</h2><p>' + esc(m.result ? m.result.text : '') + '</p>' +
-        '<p class="small muted">Undo/redo lock once the result is final. To correct this match, an admin, owner, or co-organizer can use Reset score on the scorecard and re-score it.</p>' +
+        '<p class="small muted">Undo/redo lock once the result is final. To correct this match, an admin, owner, co-owner, or co-organizer can use Reset score on the scorecard and re-score it.</p>' +
         '<p><a class="btn" href="#/match/' + m.id + '">View scorecard</a></p></div>';
       return;
     }
@@ -2254,9 +2311,12 @@
     var u = user();
     if (!u) { navigate('#/login'); return; }
     var tournaments = Storage.loadTournaments();
-    var mine = tournaments.filter(function (t) { return t.ownerId === u.id; });
+    var mine = tournaments.filter(function (t) {
+      return t.ownerId === u.id || Permissions.tournamentRole(u, t) === 'co-owner';
+    });
     var assigned = tournaments.filter(function (t) {
-      return t.ownerId !== u.id && (t.assignments || []).some(function (a) { return a.userId === u.id; });
+      var r = Permissions.tournamentRole(u, t);
+      return t.ownerId !== u.id && (r === 'co-organizer' || r === 'scorer' || r === 'viewer');
     });
     var allMatches = Storage.loadMatches();
     var scorable = allMatches.filter(function (m) {
@@ -2277,7 +2337,7 @@
       (myStandalone.length ? '<div class="grid grid-2">' + myStandalone.map(function (m) { return matchCard(tLike(m), m); }).join('') + '</div>'
         : '<div class="empty">No standalone matches yet. Arrange a one-off match without a tournament.</div>') +
       '<h2>My tournaments</h2>' +
-      (mine.length ? '<div class="grid grid-2">' + mine.map(tournamentCard).join('') + '</div>' : '<div class="empty">You have not created a tournament yet.</div>') +
+      (mine.length ? '<div class="grid grid-2">' + mine.map(tournamentCard).join('') + '</div>' : '<div class="empty">You have not created or co-own a tournament yet.</div>') +
       '<h2>Assigned to me</h2>' +
       (assigned.length ? '<div class="grid grid-2">' + assigned.map(tournamentCard).join('') + '</div>' : '<div class="empty">No tournament assignments yet.</div>') +
       '<div class="card"><h3>Change password</h3><form id="pw-form"><div class="form-grid">' +

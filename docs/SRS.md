@@ -7,9 +7,9 @@
 | Project | Cricket Tournament & Live Scoring — static, browser-only web app |
 | Author / Owner | Md Sayem Sobhan Milad |
 | Repository | https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring |
-| Document version | 1.1 |
+| Document version | 1.2 |
 | Date | 7 December 2026 |
-| Application version | v6 (v5 commit `b378d24` + standalone matches, swap batters, prominent Delete match) |
+| Application version | v7 (v6 commit `53ff1c9` + co-owner role with full owner parity) |
 | Technology | Plain HTML5, CSS3, vanilla JavaScript (ES5-style, UMD modules); no backend, no database server, no frameworks, no build tools, no external/CDN resources |
 | Data storage | Browser `localStorage` (session in `sessionStorage`) |
 
@@ -44,7 +44,7 @@ The system is a fully client-side web application for managing cricket tournamen
 - Public, no-login browsing of tournaments, fixtures, points tables, statistics, live and completed scorecards.
 - Authenticated tournament creation and management (teams, players, fixtures, settings).
 - Standalone matches: one-off matches arranged without a tournament, with their own teams and players.
-- Delegation: owners assign co-organizers, scorers, and viewers; per-match scorer assignment.
+- Delegation: owners assign co-owners (full owner parity), co-organizers, scorers, and viewers; per-match scorer assignment.
 - Ball-by-ball live scoring with a complete cricket rules engine, unlimited undo/redo while a match is live, a swap-batters control, and cross-tab live updates.
 - Points tables with Net Run Rate (NRR), tournament statistics (most runs / most wickets), and automatic Man of the Match calculation.
 - Downloadable PDF scorecards generated in the browser.
@@ -68,7 +68,8 @@ Out of scope: any server component, multi-device real-time synchronization, paym
 | BBI | Best Bowling in an Innings (e.g. 4/18) |
 | HS | Highest Score (HS* = not out) |
 | Owner | The user who created a tournament (or a standalone match) |
-| Assignee | A user assigned to a tournament as co-organizer, scorer, or viewer |
+| Assignee | A user assigned to a tournament as co-owner, co-organizer, scorer, or viewer |
+| Co-owner | An assignee with full owner parity: every tournament-scoped action the owner can perform, including deleting the tournament |
 | Standalone match | A one-off match arranged without a tournament; carries its own two teams and player pool |
 | Swap event | A non-ball event-log entry recording that the scorer swapped the striker/non-striker ends |
 
@@ -77,12 +78,12 @@ Out of scope: any server component, multi-device real-time synchronization, paym
 1. Project repository: https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring
 2. `README.md` in the repository (run instructions, schema, permission matrix).
 3. Source modules: `js/scoring.js`, `js/points.js`, `js/settings.js`, `js/stats.js`, `js/storage.js`, `js/auth.js`, `js/permissions.js`, `js/scrollkeeper.js`, `js/pdf.js`, `js/app.js`.
-4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js` (69 automated tests).
+4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js` (75 automated tests).
 
 ### 1.5 Document Conventions
 
 - Functional requirements are numbered `FR-<AREA>-<NN>`; non-functional requirements `NFR-<AREA>-<NN>`.
-- "Shall" denotes a mandatory requirement. All requirements in Section 3 are implemented in application v6 unless explicitly marked as a limitation in Section 10.
+- "Shall" denotes a mandatory requirement. All requirements in Section 3 are implemented in application v7 unless explicitly marked as a limitation in Section 10.
 - Priority is uniform (all requirements are core to the delivered product); ordering within a subsection is logical, not priority-based.
 
 ---
@@ -116,10 +117,11 @@ The product is a self-contained static web application. It has no server tier: t
 | Viewer (assigned) | Logged-in user assigned read-only access to a tournament, including private ones. | Basic |
 | Scorer | Logged-in user assigned to score matches (tournament-level or per-match). Operates the scoring pad under time pressure, often on a phone. | Basic–intermediate |
 | Co-organizer | Trusted helper: edits tournament content, creates matches, assigns scorers. | Intermediate |
+| Co-owner | Added by the owner (or another co-owner/admin) with full owner parity: scores, edits, assigns people, deletes the tournament. | Intermediate |
 | Owner | Tournament creator; full control of their tournament including assignments and deletion. | Intermediate |
 | Admin | System administrator: user management, global settings, all data, activity log, backups, factory reset. | Intermediate |
 
-Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public** (Section 7).
+Permission hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewer > Public** (Section 7).
 
 ### 2.4 Operating Environment
 
@@ -159,20 +161,23 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 
 ### 3.2 Access Control & Assignments (FR-ACC)
 
-- **FR-ACC-01** — The system shall enforce a three-tier access model: Public (not logged in), User (logged in), Admin; plus per-tournament roles Owner, Co-organizer, Scorer, Viewer.
+- **FR-ACC-01** — The system shall enforce a three-tier access model: Public (not logged in), User (logged in), Admin; plus per-tournament roles Owner (creator), Co-owner, Co-organizer, Scorer, Viewer.
 - **FR-ACC-02** — A user who creates a tournament shall automatically become its owner, with no approval step. Any logged-in user may create tournaments.
-- **FR-ACC-03** — Owners (and co-organizers, within their remit) shall assign existing users to a tournament as co-organizer, scorer, or viewer. Assignment shall select only from existing admin-created users; assigning a non-existent user shall be impossible.
-- **FR-ACC-04** — Owners/co-organizers shall assign one or more scorers per match; assigned scorers may open the live scoring UI for that match.
-- **FR-ACC-05** — Tournament and match pages shall show an "Assigned to" panel listing assignees and roles; add/remove controls shall be visible only to users permitted to manage assignments.
+- **FR-ACC-03** — Owners, co-owners, and co-organizers (within their remit) shall assign existing users to a tournament as co-owner, co-organizer, scorer, or viewer, and shall change an existing assignee's role from the Assignments tab. Granting, changing to/from, or removing the Co-owner role shall be owner-level only (owner/co-owner/admin); co-organizers manage non-co-owner roles only. Assignment shall select only from existing admin-created users; assigning a non-existent user shall be impossible.
+- **FR-ACC-04** — Owners/co-owners/co-organizers shall assign one or more scorers per match; assigned scorers may open the live scoring UI for that match.
+- **FR-ACC-05** — The Assignments tab ("Assigned to" panel) shall list the Owner (creator) pinned first with no controls, then assignees with role badges (Co-owner, Co-organizer, Scorer, Viewer). Add, role-change, and remove controls shall be visible only to users permitted to manage that assignment; the Co-owner option shall be labelled "Co-owner — full owner access" with a hint that a co-owner can do everything the owner can, including deleting the tournament.
 - **FR-ACC-06** — Every action button shall be permission-gated via `can(action, resource)`; actions the viewer cannot perform shall be hidden (never rendered as broken controls).
 - **FR-ACC-07** — Private tournaments shall be visible only to their owner, assignees, and admins. Public tournaments shall be visible to everyone.
-- **FR-ACC-08** — The permission hierarchy Admin > Owner > Co-organizer > Scorer > Viewer > Public shall be enforced on every write (Section 7).
+- **FR-ACC-08** — The permission hierarchy Admin > Owner = Co-owner > Co-organizer > Scorer > Viewer > Public shall be enforced on every write (Section 7).
+- **FR-ACC-09** — A co-owner shall have full owner parity for every tournament-scoped action: tournament edit/settings, team/player management, fixture generation, match create/edit/setup/score/delete, scorer assignment, score reset, Man of the Match override, tournament assignment management (including other co-owners), tournament export, and tournament deletion (typed-name confirmation still required). Parity shall be enforced centrally in `can()` and re-checked by write handlers and storage guards (undo/redo, score reset, tournament delete), not only in button visibility.
+- **FR-ACC-10** — The original owner (`tournament.ownerId`) shall never be removable or demotable through assignments: assignment add/remove/change operations targeting the owner shall be rejected, and the owner shall not appear as an assignment row. Any assignee (co-owner, co-organizer, scorer, viewer) may remove their own assignment (leave the tournament), immediately losing tournament access. Ownership transfer is out of scope.
+- **FR-ACC-11** — Co-owned tournaments shall appear under "My tournaments" on the co-owner's dashboard, labelled Co-owner; other assignments appear under "Assigned to me".
 
 ### 3.3 Settings & Rules Configuration (FR-SET)
 
 - **FR-SET-01** — The system shall support three-level settings inheritance: **Global → Tournament → Match**. Effective values resolve from the most specific level that defines them. Standalone matches resolve **Global → Match** (no tournament level).
 - **FR-SET-02** — The Settings UI shall show, for each setting, a source badge indicating which level supplied the effective value (global / tournament / match), and a "Reset to global" action that deletes the override.
-- **FR-SET-03** — Global defaults shall be editable by admins only (Admin → Settings). Tournament overrides shall be editable by owner/co-organizer/admin (Tournament → Settings). Match overrides (overs, players per team, ball type only) shall be editable on the match edit form.
+- **FR-SET-03** — Global defaults shall be editable by admins only (Admin → Settings). Tournament overrides shall be editable by owner/co-owner/co-organizer/admin (Tournament → Settings). Match overrides (overs, players per team, ball type only) shall be editable on the match edit form.
 - **FR-SET-04** — Configurable settings and defaults shall be:
 
 | Setting | Default | Notes |
@@ -197,14 +202,14 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 ### 3.4 Tournament Management (FR-TOR)
 
 - **FR-TOR-01** — Authorized users shall create tournaments with: name, format (T20/ODI/Test/Custom), overs, ball type, squad size, start/end dates, points rules (via settings), and visibility (public/private).
-- **FR-TOR-02** — Tournaments shall follow the lifecycle **draft → ongoing → completed → archived**, controllable by owner/co-organizer/admin.
+- **FR-TOR-02** — Tournaments shall follow the lifecycle **draft → ongoing → completed → archived**, controllable by owner/co-owner/co-organizer/admin.
 - **FR-TOR-03** — The tournament page shall provide tabs: Overview, Fixtures, Points Table, Stats, Teams & Players, Settings, Assignments.
 - **FR-TOR-04** — The Overview shall summarize status, teams, matches (live/upcoming/completed), and organizer actions permitted for the viewer.
-- **FR-TOR-05** — Owners/admins shall delete a tournament only after typing its exact name in a confirmation dialog; deletion shall cascade to all its matches, scores, and redo stacks, and write an activity-log entry.
+- **FR-TOR-05** — Owners/co-owners/admins shall delete a tournament only after typing its exact name in a confirmation dialog; deletion shall cascade to all its matches, scores, and redo stacks, and write an activity-log entry.
 
 ### 3.5 Teams & Players (FR-PLY)
 
-- **FR-PLY-01** — Teams shall be created within a tournament (add/edit/remove) by owner/co-organizer/admin.
+- **FR-PLY-01** — Teams shall be created within a tournament (add/edit/remove) by owner/co-owner/co-organizer/admin.
 - **FR-PLY-02** — Players belong to a tournament's player pool and are assigned to a team, with fields: name, team, role (e.g. Batter, Bowler, All-rounder, Wicket-keeper).
 - **FR-PLY-03** — The system shall enforce squad size when adding players to a team.
 - **FR-PLY-04** — Players shall be addable one by one with an explicit role.
@@ -216,7 +221,7 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 
 - **FR-FIX-01** — The system shall auto-generate round-robin fixtures using the circle method.
 - **FR-FIX-02** — The system shall generate knockout brackets (semi-finals/final) with TBD team slots (null team, labelled e.g. "TBD (A1)"); TBD slots are filled by editing the match once qualifiers are known.
-- **FR-FIX-03** — Fixtures shall also be addable, editable, and deletable manually (owner/co-organizer/admin), with match date, venue, and overs override.
+- **FR-FIX-03** — Fixtures shall also be addable, editable, and deletable manually (owner/co-owner/co-organizer/admin), with match date, venue, and overs override.
 
 ### 3.7 Match Management & Setup (FR-MAT)
 
@@ -282,7 +287,7 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
   - *Winning-team bonus:* +10 to every player on the winning team (none for tie/NR).
   - *Tie-breaks:* winning team → more wickets → more runs → fewer balls faced → earlier batting order.
 - **FR-STA-05** — The match page and public scorecard shall display the MoM with a points breakdown and a top-3 impact table; match cards shall show a one-line MoM summary.
-- **FR-STA-06** — Admins, the owner, and co-organizers shall be able to override the MoM from a dropdown of playing-XI players (stored with `auto:false`; computed points remain visible as reference; override is activity-logged).
+- **FR-STA-06** — Admins, the owner, co-owners, and co-organizers shall be able to override the MoM from a dropdown of playing-XI players (stored with `auto:false`; computed points remain visible as reference; override is activity-logged).
 
 ### 3.13 Public Viewing & Live Updates (FR-PUB)
 
@@ -293,14 +298,14 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 ### 3.14 Data Management (FR-DAT)
 
 - **FR-DAT-01** — Admins shall export the full dataset (all `cricket_*` keys) as a JSON file and import a JSON backup to replace the dataset after validation and confirmation (import logs the user out; they log in with an account from the backup).
-- **FR-DAT-02** — Owners/co-organizers/admins shall export a single tournament (with its matches and scores) as JSON.
-- **FR-DAT-03** — Delete/reset operations: delete tournament (FR-TOR-05); delete match (see FR-DEL; removes match + score + redo stack); reset score (owner/co-organizer/admin; clears ball-by-ball record, match returns to upcoming, toss/XIs kept, result discarded); factory reset (admin only; typed `RESET` confirmation; erases all `cricket_*` data and reseeds fresh with only the default admin).
+- **FR-DAT-02** — Owners/co-owners/co-organizers/admins shall export a single tournament (with its matches and scores) as JSON.
+- **FR-DAT-03** — Delete/reset operations: delete tournament (FR-TOR-05); delete match (see FR-DEL; removes match + score + redo stack); reset score (owner/co-owner/co-organizer/admin; clears ball-by-ball record, match returns to upcoming, toss/XIs kept, result discarded); factory reset (admin only; typed `RESET` confirmation; erases all `cricket_*` data and reseeds fresh with only the default admin).
 - **FR-DAT-04** — All destructive operations shall require confirmation and write activity-log entries.
 - **FR-DAT-05** — On upgrade from the earlier demo-seeded version, the system shall perform a one-time migration clearing seeded demo data (demo tournament, demo users, unedited seeded draft) while preserving user-created/edited data; the migration shall be idempotent (seed-version marker `cricket_meta`).
 
 ### 3.15 Activity Log (FR-LOG)
 
-- **FR-LOG-01** — The system shall log significant actions with timestamp, user, action, and details (creation/editing/deletion of tournaments, matches, players, and standalone matches; scoring milestones; undo/redo; batter swaps; MoM overrides; imports; resets), retaining the latest 1000 entries.
+- **FR-LOG-01** — The system shall log significant actions with timestamp, user, action, and details (creation/editing/deletion of tournaments, matches, players, and standalone matches; assignment add/remove/role-change (naming the role); scoring milestones; undo/redo; batter swaps; MoM overrides; imports; resets), retaining the latest 1000 entries.
 - **FR-LOG-02** — Admins shall view the activity log (Admin → Activity).
 
 ### 3.16 Admin Console (FR-ADM)
@@ -310,7 +315,7 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 
 ### 3.17 Delete Match (FR-DEL)
 
-- **FR-DEL-01** — Every match row in the tournament Fixtures tab shall show a clearly labelled **Delete match** button to users holding `match.delete` permission (owner/co-organizer/admin), in all match states (upcoming, live, completed).
+- **FR-DEL-01** — Every match row in the tournament Fixtures tab shall show a clearly labelled **Delete match** button to users holding `match.delete` permission (owner/co-owner/co-organizer/admin), in all match states (upcoming, live, completed).
 - **FR-DEL-02** — The match page organizer actions shall include a clearly labelled **Delete match** button under the same permission, including on standalone match pages (owner/admin).
 - **FR-DEL-03** — Deletion shall require a confirmation dialog; for a live match the confirmation shall warn that the in-progress score will be permanently removed.
 - **FR-DEL-04** — Deletion shall cascade: the match record, its score record, and its redo stack are removed; points tables and statistics recompute automatically (they are always derived); an activity-log entry is written. Deleting one match shall not affect other matches or the tournament.
@@ -376,7 +381,7 @@ None at runtime. Cross-tab communication uses the browser `storage` event within
 | Key | Contents |
 |---|---|
 | `cricket_users` | `[{id, username, displayName, passwordHash, role:'admin'\|'user', active, createdAt}]` |
-| `cricket_tournaments` | `[{id, name, format, visibility, status, ownerId, settings, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId,role}], startDate, endDate, createdAt, updatedAt}]` |
+| `cricket_tournaments` | `[{id, name, format, visibility, status, ownerId, settings, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId,role:'co-owner'|'co-organizer'|'scorer'|'viewer'}], startDate, endDate, createdAt, updatedAt}]` |
 | `cricket_matches` | `[{id, tournamentId (null=standalone), teamAId, teamBId (null=TBD), label, venue, date, overs, status, toss, playingXI, battingFirstTeamId, scorers, settings, standalone?:{ownerId, teams, players}, result, createdAt, updatedAt}]` |
 | `cricket_scores_<matchId>` | Score record (Section 5.2) |
 | `cricket_redo_<matchId>` | Redo stack with innings context (Section 5.2) |
@@ -438,25 +443,25 @@ Swap event: `{type:'swap', at}` — recorded by the Swap batters control (FR-SWP
 
 ## 7. Permission Matrix
 
-Hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public**. Enforcement: central `can(action, resource)` in `js/permissions.js` (actions include `tournament.create/edit/delete/settings/assign/export/view`, `team.manage`, `player.manage`, `fixtures.generate`, `match.create/edit/setup/score/delete/assignScorer/award/view`, `score.reset`, `settings.global`, `users.manage`, `activity.view`, `data.export/import/reset`).
+Hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewer > Public**. Enforcement: central `can(action, resource)` in `js/permissions.js` (actions include `tournament.create/edit/delete/settings/assign/export/view`, `team.manage`, `player.manage`, `fixtures.generate`, `match.create/edit/setup/score/delete/assignScorer/award/view`, `score.reset`, `settings.global`, `users.manage`, `activity.view`, `data.export/import/reset`).
 
-| Action | Public | Viewer | Scorer | Co-organizer | Owner | Admin |
-|---|---|---|---|---|---|---|
-| View public tournament/match | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| View private tournament | – | ✓ (assigned) | ✓ | ✓ | ✓ | ✓ |
-| Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓ |
-| Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ |
-| Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
-| Create standalone match (becomes owner) | – | ✓* | ✓* | ✓* | ✓* | ✓ |
-| Score matches (incl. unlimited undo/redo + swap batters while live) | – | – | ✓ | ✓ | ✓ | ✓ |
-| Override Man of the Match | – | – | – | ✓ | ✓ | ✓ |
-| Assign co-organizers/scorers/viewers | – | – | – | ✓ | ✓ | ✓ |
-| Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ |
-| Delete tournament | – | – | – | – | ✓ | ✓ |
-| Manage users, global settings, activity log, full backup | – | – | – | – | – | ✓ |
-| Factory reset | – | – | – | – | – | ✓ |
+| Action | Public | Viewer | Scorer | Co-organizer | Co-owner | Owner | Admin |
+|---|---|---|---|---|---|---|---|
+| View public tournament/match | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| View private tournament | – | ✓ (assigned) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓* | ✓ |
+| Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Create standalone match (becomes owner) | – | ✓* | ✓* | ✓* | ✓* | ✓* | ✓ |
+| Score matches (incl. unlimited undo/redo + swap batters while live) | – | – | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Override Man of the Match | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Assign tournament roles | – | – | – | ✓‡ | ✓ | ✓ | ✓ |
+| Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Delete tournament | – | – | – | – | ✓ | ✓ | ✓ |
+| Manage users, global settings, activity log, full backup | – | – | – | – | – | – | ✓ |
+| Factory reset | – | – | – | – | – | – | ✓ |
 
-\* Any logged-in user can create a tournament (or a standalone match) and becomes its owner; assignments matter only for working on someone else's tournament. Matches lock once live (admins may still edit metadata); undo/redo lock once the result is final. For standalone matches the creator is Owner in this matrix (organizer-level for that match), assigned scorers are Scorer, and match viewing is public for everyone (FR-STD-05). The Delete match action is surfaced on every Fixtures row and match page for permitted users (FR-DEL).
+\* Any logged-in user can create a tournament (or a standalone match) and becomes its owner; assignments matter only for working on someone else's tournament. Matches lock once live (admins may still edit metadata); undo/redo lock once the result is final. For standalone matches the creator is Owner in this matrix (organizer-level for that match), assigned scorers are Scorer, and match viewing is public for everyone (FR-STD-05). The Delete match action is surfaced on every Fixtures row and match page for permitted users (FR-DEL). ‡ Co-organizers manage non-co-owner roles only; granting/changing/removing Co-owner is owner-level (FR-ACC-03). The Owner (creator) can never be removed or demoted through assignments, and any assignee may leave the tournament (FR-ACC-10).
 
 ---
 
@@ -474,22 +479,23 @@ Hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public**. Enforcem
 10. Every ball is saved immediately; the event log is the source of truth and all cards/tables are derived by replay.
 11. Swap batters exchanges ends without counting as a ball; it is an undoable event-log entry (FR-SWP).
 12. Standalone matches are self-contained (own teams/players, Global → Match settings) and never affect tournament points or stats (FR-STD).
+13. A co-owner can do everything the tournament owner can, including deleting the tournament; the Owner (creator) can never be removed or demoted through assignments, and any assignee may leave (FR-ACC-09/10).
 
 ---
 
 ## 9. Verification & Validation
 
-Automated Node test suites (run: `node tests/<suite>.test.js`), 69 tests total, all passing at v6, plus a jsdom UI smoke test of the v6 flows (standalone creation → players → setup → scoring → swap/undo → delete-match prominence and cascades):
+Automated Node test suites (run: `node tests/<suite>.test.js`), 75 tests total, all passing at v7, plus a jsdom UI smoke test of the v6 flows (standalone creation → players → setup → scoring → swap/undo → delete-match prominence and cascades):
 
 | Suite | Tests | Coverage |
 |---|---|---|
 | `tests/scoring.test.js` | 20 | Legal-ball counting, strike rotation, run-out ends, free-hit restrictions, bowler limits, maidens with byes, 8-player all-out, target chase, ties, retired hurt, undo-by-replay, NRR full-quota, bonus points, head-to-head tiebreakers, settings inheritance, swap batters (ends exchange, next-ball credit, non-legal semantics, free-hit survival, double-swap identity, replay exactness, rejection states, bowler-pick interplay) |
-| `tests/storage.test.js` | 30 | Fresh seed, v1→v2 migration (+ edited-draft preservation, idempotency), factory reset, score reset, delete cascades (tournament; live + completed match with points recompute), unlimited undo (exact per-ball state restoration, zero-ball reset, boundary crossing, completion lock, guards), redo (round-trip, boundary/zero-ball restore, divergence, locks), bulk-add parsing/limits, wicket-keeper bowling eligibility, swap undo/redo (ball-count semantics, swap-only reset, divergence), standalone matches (create/context/settings, permissions, full flow to result + MoM, tournament exclusion, delete cascade, export/import) |
+| `tests/storage.test.js` | 36 | Fresh seed, v1→v2 migration (+ edited-draft preservation, idempotency), factory reset, score reset, delete cascades (tournament; live + completed match with points recompute), unlimited undo (exact per-ball state restoration, zero-ball reset, boundary crossing, completion lock, guards), redo (round-trip, boundary/zero-ball restore, divergence, locks), bulk-add parsing/limits, wicket-keeper bowling eligibility, swap undo/redo (ball-count semantics, swap-only reset, divergence), standalone matches (create/context/settings, permissions, full flow to result + MoM, tournament exclusion, delete cascade, export/import), co-owner role (owner parity across all actions, assignment add/promote/remove with role-named logging, owner protection, co-owner grant restrictions, self-removal, storage guards for undo/redo/reset/delete) |
 | `tests/stats.test.js` | 7 | MoM points arithmetic and tiers, bowler-beats-batter, tie-breaks, NR/tie handling, tournament aggregates (averages, HS*, BBI, caps) |
 | `tests/scroll.test.js` | 5 | Scroll save/restore round-trip, route-key preservation logic |
 | `tests/pdf.test.js` | 7 | PDF structure and xref offsets, content/footers, multi-page pagination, WinAnsi sanitization, model assembly, filenames |
 
-Acceptance criteria (all met at v6): a scorer can run a full match end-to-end (setup → score → result → points/stats/MoM → PDF) on a phone browser offline, in a tournament or as a standalone match; a refresh mid-match restores exact state; a public tab shows live updates; undo/redo/swap behave per FR-UND/FR-SWP; Delete match is findable on every Fixtures row and match page (FR-DEL); generated PDFs open in standard readers (`pdfinfo`-validated).
+Acceptance criteria (all met at v7): a scorer can run a full match end-to-end (setup → score → result → points/stats/MoM → PDF) on a phone browser offline, in a tournament or as a standalone match; a refresh mid-match restores exact state; a public tab shows live updates; undo/redo/swap behave per FR-UND/FR-SWP; Delete match is findable on every Fixtures row and match page (FR-DEL); a co-owner can score, manage, and delete the tournament exactly like the owner while the Owner (creator) remains protected (FR-ACC-09/10); generated PDFs open in standard readers (`pdfinfo`-validated).
 
 ---
 
@@ -537,9 +543,9 @@ js/permissions.js           Central can(action, resource) + matrix
 js/scrollkeeper.js          Scroll preservation across re-renders
 js/pdf.js                   Hand-written PDF scorecard generator (pure)
 js/app.js                   Router, views, scoring UI, toasts/modals
-tests/*.test.js             55 Node tests (5 suites)
+tests/*.test.js             75 Node tests (5 suites)
 docs/SRS.md                 This document
 README.md                   Run guide, schema, matrix, limitations
 ```
 
-*End of SRS v1.0.*
+*End of SRS v1.2.*

@@ -52,31 +52,48 @@ visitors; a **Login** button is in the header.
 
 ## What each role can do
 
-Hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public**.
+Hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewer > Public**.
 Every button is gated by the central `can(action, resource)` helper in
 `js/permissions.js`, and write handlers re-check it.
 
-| Action | Public | Viewer | Scorer | Co-organizer | Owner | Admin |
-|---|---|---|---|---|---|---|
-| View public tournament/match | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
-| View private tournament | – | ✓ (assigned) | ✓ | ✓ | ✓ | ✓ |
-| Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓ |
-| Create standalone match (becomes owner) | – | ✓* | ✓* | ✓* | ✓* | ✓ |
-| Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ |
-| Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
-| Score matches (incl. unlimited undo/redo while live) | – | – | ✓ | ✓ | ✓ | ✓ |
-| Override Man of the Match | – | – | – | ✓ | ✓ | ✓ |
-| Assign co-organizers/scorers/viewers | – | – | – | ✓ | ✓ | ✓ |
-| Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ |
-| Delete tournament | – | – | – | – | ✓ | ✓ |
-| Manage users, global settings, activity log, full backup | – | – | – | – | – | ✓ |
-| Factory reset (erase everything, fresh start) | – | – | – | – | – | ✓ |
+| Action | Public | Viewer | Scorer | Co-organizer | Co-owner | Owner | Admin |
+|---|---|---|---|---|---|---|---|
+| View public tournament/match | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
+| View private tournament | – | ✓ (assigned) | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓* | ✓ |
+| Create standalone match (becomes owner) | – | ✓* | ✓* | ✓* | ✓* | ✓* | ✓ |
+| Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Score matches (incl. unlimited undo/redo while live) | – | – | ✓ | ✓ | ✓ | ✓ | ✓ |
+| Override Man of the Match | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Assign tournament roles | – | – | – | ✓‡ | ✓ | ✓ | ✓ |
+| Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ | ✓ |
+| Delete tournament | – | – | – | – | ✓ | ✓ | ✓ |
+| Manage users, global settings, activity log, full backup | – | – | – | – | – | – | ✓ |
+| Factory reset (erase everything, fresh start) | – | – | – | – | – | – | ✓ |
 
 \* Any logged-in user can create a tournament and becomes its owner — no
 assignment or approval needed. Assignments matter only for working on
 *someone else's* tournament. Assignments pick only from existing
 (admin-created) users. Private tournaments are visible only to the owner,
-assignees, and admins. Matches lock once live (admins can still edit;
+assignees, and admins.
+
+‡ Co-organizers can assign co-organizer/scorer/viewer roles, but granting,
+changing, or removing the **Co-owner** role is owner-level only (owner,
+co-owner, or admin).
+
+**Co-owners** have full owner parity: a co-owner can score and do
+everything the tournament owner can, including editing settings, managing
+teams/players/fixtures/matches, assigning people, overriding Man of the
+Match, exporting, and deleting the tournament (typed-name confirmation
+still required). To add one, go to Tournament → **Assignments**, pick the
+user, and choose **"Co-owner — full owner access"** (or change an existing
+assignee's role with the role dropdown in their row). The original owner
+is shown pinned as **Owner (creator)** and can never be removed or demoted
+through assignments. Any assignee can leave a tournament with **Leave
+tournament**, which immediately removes their access. Co-owned
+tournaments appear under **My tournaments** on the co-owner's dashboard,
+labelled Co-owner. Matches lock once live (admins can still edit;
 scoring corrections use Undo/Redo while live — both lock once the result is
 final, after which Reset score is the correction path).
 
@@ -91,12 +108,12 @@ are always public. See "Standalone matches" below.
 Everything destructive asks for confirmation first and writes an
 activity-log entry:
 
-- **Delete tournament** (owner/admin) — Tournament → **Settings** tab →
+- **Delete tournament** (owner/co-owner/admin) — Tournament → **Settings** tab →
   Danger zone (also in Organizer actions on the Overview tab and the Edit
   tournament form). You must type the tournament's name to confirm. Deleting
   permanently removes the tournament, **all its matches, and all their
   scores**. Export the tournament JSON first if you might need it.
-- **Delete match** (owner/co-organizer/admin; standalone: match owner/admin) —
+- **Delete match** (owner/co-owner/co-organizer/admin; standalone: match owner/admin) —
   a clearly labelled **Delete match** button appears on **every row of the
   tournament Fixtures tab** (upcoming, live, and completed matches alike)
   and in the organizer actions on the match page (standalone match pages
@@ -105,7 +122,7 @@ activity-log entry:
   Deleting removes the match, its score record, and its redo stack; the
   points table and stats recompute automatically, and an activity-log
   entry is written.
-- **Reset score** (owner/co-organizer/admin) — Fixtures tab, match page, or
+- **Reset score** (owner/co-owner/co-organizer/admin) — Fixtures tab, match page, or
   scoring page. Clears the ball-by-ball record and returns the match to
   *upcoming* (toss and playing XIs are kept; any result is discarded), so
   you can re-score from scratch. This is the only correction path after a
@@ -171,7 +188,7 @@ defaults), and ball type. You become the match owner.
    ball — or manually starting an innings — clears the redo stack, since
    the match has diverged from the undone timeline. Undo and redo both
    **lock once the result is final** (match completed) — after that,
-   corrections need **Reset score** (admin/owner/co-organizer) and a
+   corrections need **Reset score** (admin/owner/co-owner/co-organizer) and a
    re-score. Any player in the XI can bowl, **including the
    wicket-keeper** — roles are descriptive labels only; the only bowling
    restrictions are the consecutive-overs and max-overs rules. Every ball
@@ -244,7 +261,7 @@ the top-3 impact table. Points (see `js/stats.js`):
 
 Highest total wins; ties break by winning team, then more wickets, more
 runs, fewer balls faced, then earlier batting order. A no-result with no
-play has no MoM. Admins, the owner, and co-organizers can **override**
+play has no MoM. Admins, the owner, co-owners, and co-organizers can **override**
 the award from a dropdown of playing-XI players on the match page (the
 computed points stay visible as reference; the override is logged).
 Resetting and re-completing a match recomputes the award.
@@ -287,7 +304,7 @@ matches between the tied teams).
 | Key | Contents |
 |---|---|
 | `cricket_users` | `[{id, username, displayName, passwordHash, role:'admin'\|'user', active, createdAt}]` |
-| `cricket_tournaments` | `[{id, name, format, visibility, status:'draft'\|'ongoing'\|'completed'\|'archived', ownerId, settings:{overrides}, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId, role}], startDate, endDate, createdAt, updatedAt}]` |
+| `cricket_tournaments` | `[{id, name, format, visibility, status:'draft'\|'ongoing'\|'completed'\|'archived', ownerId, settings:{overrides}, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId, role:'co-owner'|'co-organizer'|'scorer'|'viewer'}], startDate, endDate, createdAt, updatedAt}]` |
 | `cricket_matches` | `[{id, tournamentId (null = standalone), teamAId, teamBId (null = TBD), label, venue, date, overs, status:'upcoming'\|'live'\|'completed', toss:{winnerTeamId, decision}, playingXI:{teamId:[playerIds]}, battingFirstTeamId, scorers:[userIds], settings:{overrides}, standalone?:{ownerId, teams:[{id,name}], players:[{id,name,teamId,role}]}, result, createdAt, updatedAt}]` |
 | `cricket_scores_<matchId>` | `{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[event…]}], currentInnings, status, updatedAt, updatedBy}` — derived state is recomputed by replaying the event log (`balls`) through the engine; events are ball events plus swap events (below) |
 | `cricket_redo_<matchId>` | Undo/redo stack for a live match: undone events (balls and swaps) with innings context (cleared when a new ball or swap is recorded, an innings is started manually, the match completes, or the score is reset/deleted) |
@@ -345,9 +362,11 @@ cover the undo/redo round-trip across innings boundaries, redo divergence
 and completion locks, bulk-add parsing and squad limits, wicket-keeper
 bowling eligibility, swap-event undo/redo (ball-count semantics, swap-only
 reset to upcoming, divergence), delete-match cascades for live and
-completed matches, and the standalone-match flow (creation, permissions,
+completed matches, the standalone-match flow (creation, permissions,
 bulk players, scoring to a result with MoM, exclusion from tournament
-points/stats, delete cascade, export/import tolerance). Scoring tests
+points/stats, delete cascade, export/import tolerance), and the co-owner
+role (full owner parity, owner protection, co-owner grant restrictions,
+self-removal, storage guards for undo/redo/reset/delete). Scoring tests
 cover swap-batters (ends exchange, next-ball credit, non-legal-ball
 semantics, free-hit survival, double-swap identity, replay exactness,
 rejection states). Scroll tests cover the save/restore helper that keeps
