@@ -287,109 +287,218 @@ function scoreData(matchId, balls) {
   check('matches cascaded', (await db.getMatch('m_1')) === null);
   check('score cascaded', (await db.getScore('m_1')) === null);
 
-  section('Catch-all dispatcher routing (api/[...path].js)');
-  var dispatch = require('../api/[...path].js');
-  function seg(path) { return path.split('/').filter(function (s) { return s !== ''; }); }
-  var routeCases = [
-    ['health', {}], ['setup', {}], ['state', {}], ['changes', {}],
-    ['settings', {}], ['export', {}], ['import', {}], ['reset', {}],
-    ['activity', {}], ['auth/login', {}], ['auth/me', {}],
-    ['auth/change-password', {}],
-    ['tournaments/t_9', { id: 't_9' }],
-    ['tournaments/t_9/assignments', { id: 't_9' }],
-    ['tournaments/t_9/assignments/u_9', { id: 't_9', userId: 'u_9' }],
-    ['matches/m_9', { id: 'm_9' }],
-    ['matches/m_9/reset-score', { id: 'm_9' }],
-    ['scores/m_9', { matchId: 'm_9' }],
-    ['users', {}], ['users/u_9', { id: 'u_9' }]
-  ];
-  var allMatched = routeCases.every(function (c) {
-    var m = dispatch._matchRoute(seg(c[0]));
-    if (!m) return false;
-    return Object.keys(c[1]).every(function (k) { return m.params[k] === c[1][k]; });
-  });
-  check('every endpoint pattern matches with params', allMatched);
-  check('unknown path does not match', dispatch._matchRoute(seg('nope')) === null);
-  check('bare /tournaments does not match', dispatch._matchRoute(seg('tournaments')) === null);
-  check('extra segment does not match', dispatch._matchRoute(seg('auth/login/extra')) === null);
-  check('segments from Vercel query.path array',
-    JSON.stringify(dispatch._segmentsFromReq({ query: { path: ['scores', 'm_1'] }, url: '/api/scores/m_1' })) === '["scores","m_1"]');
-  check('segments from URL fallback decode ids',
-    JSON.stringify(dispatch._segmentsFromReq({ url: '/api/tournaments/t%20x/assignments' })) === '["tournaments","t x","assignments"]');
-  check('trailing slash tolerated',
-    JSON.stringify(dispatch._segmentsFromReq({ url: '/api/health/' })) === '["health"]');
+  section('Grouped entry routing (Vercel file routing simulation)');
+  var dispatch = require('../api/_lib/dispatch.js');
+  var entrySingle = require('../api/[action].js');
+  var entryAuth = require('../api/auth/[action].js');
+  var entryTournament = require('../api/tournaments/[id].js');
+  var entryAssignments = require('../api/tournaments/[id]/assignments.js');
+  var entryAssignmentUser = require('../api/tournaments/[id]/assignments/[userId].js');
+  var entryMatch = require('../api/matches/[id].js');
+  var entryResetScore = require('../api/matches/[id]/reset-score.js');
+  var entryScore = require('../api/scores/[matchId].js');
+  var entryUser = require('../api/users/[id].js');
+
+  check('single entry knows health/setup/state/changes/settings/export/import/reset/activity/users',
+    ['health', 'setup', 'state', 'changes', 'settings', 'export', 'import', 'reset', 'activity', 'users']
+      .every(function (a) { return !!dispatch._single[a]; }));
+  check('auth entry knows login/me/change-password',
+    ['login', 'me', 'change-password'].every(function (a) { return !!dispatch._auth[a]; }));
+  check('fixedParams reads Vercel query params (nested)',
+    JSON.stringify(dispatch._fixedParams(dispatch._fixed.tournamentAssignmentUser,
+      { query: { id: 't_9', userId: 'u_9' }, url: '/api/tournaments/t_9/assignments/u_9' })) === '{"id":"t_9","userId":"u_9"}');
+  check('fixedParams falls back to URL and decodes ids',
+    JSON.stringify(dispatch._fixedParams(dispatch._fixed.tournamentAssignments,
+      { url: '/api/tournaments/t%20x/assignments' })) === '{"id":"t x"}');
+  check('fixedParams rejects wrong shape',
+    dispatch._fixedParams(dispatch._fixed.score, { url: '/api/tournaments/t_1' }) === null);
+  check('actionOf prefers Vercel query.action',
+    dispatch._actionOf({ query: { action: 'login' }, url: '/api/auth/login' }, 1, 'auth') === 'login');
+  check('actionOf falls back to URL segment',
+    dispatch._actionOf({ url: '/api/auth/change-password' }, 1, 'auth') === 'change-password');
 
   function mockRes() {
     return { statusCode: 0, headers: {}, body: '',
       setHeader: function (k, v) { this.headers[k] = v; },
       end: function (b) { this.body = b || ''; } };
   }
-  async function httpCall(method, url, opts) {
+  /* Simulate Vercel: req.query carries dynamic params merged with the
+   * query string; req.url carries the encoded path + query string. */
+  function vq(url, params) {
+    var q = {};
+    new URL(url, 'http://localhost').searchParams.forEach(function (v, k) { q[k] = v; });
+    Object.keys(params || {}).forEach(function (k) { q[k] = params[k]; });
+    return q;
+  }
+  async function entryCall(entry, method, url, params, opts) {
     opts = opts || {};
     var req = { method: method, url: url, headers: opts.headers || {}, body: opts.body };
-    if (opts.query !== undefined) req.query = opts.query;
+    if (!opts.noQuery) req.query = vq(url, params);
     var res = mockRes();
-    await dispatch(req, res);
+    await entry(req, res);
     var json = null;
     try { json = JSON.parse(res.body); } catch (e) { /* leave null */ }
     return { status: res.statusCode, json: json };
   }
 
-  r = await httpCall('GET', '/api/health');
-  check('dispatch GET /api/health -> 200', r.status === 200 && r.json.ok === true && r.json.mode === 'cloud');
-  r = await httpCall('GET', '/api/health', { query: { path: ['health'] } });
-  check('dispatch via query.path array -> 200', r.status === 200);
-  r = await httpCall('GET', '/api/definitely-not-a-route');
-  check('dispatch unknown path -> 404 JSON', r.status === 404 && r.json.error === 'not-found');
-  r = await httpCall('POST', '/api/health');
-  check('dispatch wrong method -> 405', r.status === 405 && r.json.error === 'method-not-allowed');
-  r = await httpCall('GET', '/api/users');
-  check('dispatch GET /api/users -> 405 (POST only)', r.status === 405);
-  r = await httpCall('GET', '/api/setup?token=test-setup-token');
-  check('dispatch setup with ?token= in URL -> 200 idempotent', r.status === 200 && r.json.seeded === false);
-  r = await httpCall('POST', '/api/auth/login', { body: { username: 'admin', password: 'admin123' } });
-  check('dispatch login -> 200 + token', r.status === 200 && !!r.json.token);
+  r = await entryCall(entrySingle, 'GET', '/api/health', { action: 'health' });
+  check('entry [action] GET /api/health -> 200', r.status === 200 && r.json.ok === true && r.json.mode === 'cloud');
+  r = await entryCall(entrySingle, 'GET', '/api/definitely-not-a-route', { action: 'definitely-not-a-route' });
+  check('entry unknown action -> 404 JSON', r.status === 404 && r.json.error === 'not-found');
+  r = await entryCall(entryAuth, 'POST', '/api/auth/nope', { action: 'nope' }, { body: {} });
+  check('entry unknown auth action -> 404 JSON', r.status === 404 && r.json.error === 'not-found');
+  r = await entryCall(entrySingle, 'POST', '/api/health', { action: 'health' }, { body: {} });
+  check('entry wrong method -> 405', r.status === 405 && r.json.error === 'method-not-allowed');
+  r = await entryCall(entrySingle, 'GET', '/api/users', { action: 'users' });
+  check('entry GET /api/users -> 405 (POST only)', r.status === 405);
+  r = await entryCall(entryTournament, 'GET', '/api/tournaments/t_disp', { id: 't_disp' });
+  check('entry GET /api/tournaments/:id -> 405 (PUT/DELETE only)', r.status === 405);
+  r = await entryCall(entryScore, 'POST', '/api/scores/m_disp', { matchId: 'm_disp' }, { body: {} });
+  check('entry POST /api/scores/:id -> 405', r.status === 405);
+  r = await entryCall(entryScore, 'GET', '/api/nope', null, { noQuery: true });
+  check('entry fixed route with wrong shape -> 404 JSON', r.status === 404 && r.json.error === 'not-found');
+  r = await entryCall(entrySingle, 'GET', '/api/setup?token=test-setup-token', { action: 'setup' });
+  check('entry setup with ?token= -> 200 idempotent', r.status === 200 && r.json.seeded === false);
+
+  r = await entryCall(entryAuth, 'POST', '/api/auth/login', { action: 'login' },
+    { body: { username: 'admin', password: 'admin123' } });
+  check('entry auth/login -> 200 + token', r.status === 200 && !!r.json.token);
   var dAuth = { authorization: 'Bearer ' + r.json.token };
-  r = await httpCall('GET', '/api/auth/me', { headers: dAuth });
-  check('dispatch me with Bearer -> 200', r.status === 200 && r.json.user.username === 'admin');
-  r = await httpCall('PUT', '/api/tournaments/t_disp', { headers: dAuth, body: { data: tournamentData('t_disp', 'Dispatch Cup') } });
-  check('dispatch PUT tournament -> 200', r.status === 200 && r.json.tournament.id === 't_disp');
-  r = await httpCall('PUT', '/api/tournaments/t%20disp2', { headers: dAuth, body: { data: tournamentData('t disp2', 'Encoded Cup') } });
-  check('dispatch URL-encoded id reaches handler decoded', r.status === 200 && r.json.tournament.id === 't disp2');
-  r = await httpCall('POST', '/api/users', { headers: dAuth, body: { username: 'disp1', password: 'secret1', displayName: 'Disp One' } });
-  check('dispatch create user -> 200', r.status === 200 && !!r.json.user.id);
+  r = await entryCall(entryAuth, 'GET', '/api/auth/me', { action: 'me' }, { headers: dAuth });
+  check('entry auth/me with Bearer -> 200', r.status === 200 && r.json.user.username === 'admin');
+  r = await entryCall(entryAuth, 'POST', '/api/auth/change-password', { action: 'change-password' },
+    { headers: dAuth, body: { currentPassword: 'admin123', newPassword: 'admin1234' } });
+  check('entry auth/change-password -> 200', r.status === 200);
+  r = await entryCall(entryAuth, 'POST', '/api/auth/login', { action: 'login' },
+    { body: { username: 'admin', password: 'admin1234' } });
+  check('entry login with new password -> 200', r.status === 200 && !!r.json.token);
+  var dAuth2 = { authorization: 'Bearer ' + r.json.token };
+  r = await entryCall(entryAuth, 'POST', '/api/auth/change-password', { action: 'change-password' },
+    { headers: dAuth2, body: { currentPassword: 'admin1234', newPassword: 'admin123' } });
+  check('entry change-password back -> 200', r.status === 200);
+
+  r = await entryCall(entryTournament, 'PUT', '/api/tournaments/t_disp', { id: 't_disp' },
+    { headers: dAuth, body: { data: tournamentData('t_disp', 'Dispatch Cup') } });
+  check('entry PUT tournament -> 200', r.status === 200 && r.json.tournament.id === 't_disp');
+  r = await entryCall(entryTournament, 'PUT', '/api/tournaments/t%20disp2', { id: 't disp2' },
+    { headers: dAuth, body: { data: tournamentData('t disp2', 'Encoded Cup') } });
+  check('entry Vercel-decoded id reaches handler', r.status === 200 && r.json.tournament.id === 't disp2');
+  r = await entryCall(entryTournament, 'PUT', '/api/tournaments/t%20disp3', null,
+    { headers: dAuth, body: { data: tournamentData('t disp3', 'URL Fallback Cup') }, noQuery: true });
+  check('entry URL-fallback decodes encoded id', r.status === 200 && r.json.tournament.id === 't disp3');
+
+  r = await entryCall(entrySingle, 'POST', '/api/users', { action: 'users' },
+    { headers: dAuth, body: { username: 'disp1', password: 'secret1', displayName: 'Disp One' } });
+  check('entry create user via [action]=users -> 200', r.status === 200 && !!r.json.user.id);
   var dispUserId = r.json.user.id;
-  r = await httpCall('POST', '/api/tournaments/t_disp/assignments', { headers: dAuth, body: { userId: dispUserId, role: 'scorer' } });
-  check('dispatch POST assignment -> 200', r.status === 200);
-  r = await httpCall('DELETE', '/api/tournaments/t_disp/assignments/' + dispUserId, { headers: dAuth });
-  check('dispatch DELETE assignment (userId param) -> 200', r.status === 200);
-  r = await httpCall('PUT', '/api/matches/m_disp', { headers: dAuth, body: { data: matchData('m_disp', 't_disp') } });
-  check('dispatch PUT match -> 200', r.status === 200);
-  r = await httpCall('PUT', '/api/scores/m_disp', { headers: dAuth, body: { data: scoreData('m_disp', 1), redo: [], expectedVersion: 0 } });
-  check('dispatch PUT score -> version 1', r.status === 200 && r.json.version === 1);
-  r = await httpCall('GET', '/api/scores/m_disp');
-  check('dispatch GET score (public) -> 200', r.status === 200 && r.json.version === 1);
-  r = await httpCall('POST', '/api/matches/m_disp/reset-score', { headers: dAuth, body: {} });
-  check('dispatch reset-score -> 200', r.status === 200 && r.json.match.status === 'upcoming');
-  r = await httpCall('PUT', '/api/settings', { headers: dAuth, body: { data: { squadSize: 11 } } });
-  check('dispatch PUT settings -> 200', r.status === 200);
-  r = await httpCall('GET', '/api/state', { headers: dAuth });
-  check('dispatch state -> 200 with epoch', r.status === 200 && r.json.epoch != null);
+  r = await entryCall(entryUser, 'PUT', '/api/users/' + dispUserId, { id: dispUserId },
+    { headers: dAuth, body: { displayName: 'Disp Uno' } });
+  check('entry PUT user -> 200', r.status === 200 && r.json.user.displayName === 'Disp Uno');
+  r = await entryCall(entryAssignments, 'POST', '/api/tournaments/t_disp/assignments', { id: 't_disp' },
+    { headers: dAuth, body: { userId: dispUserId, role: 'scorer' } });
+  check('entry POST assignment -> 200', r.status === 200);
+  r = await entryCall(entryAssignmentUser, 'DELETE', '/api/tournaments/t_disp/assignments/' + dispUserId,
+    { id: 't_disp', userId: dispUserId }, { headers: dAuth });
+  check('entry DELETE assignment (nested params) -> 200', r.status === 200);
+
+  r = await entryCall(entryMatch, 'PUT', '/api/matches/m_disp', { id: 'm_disp' },
+    { headers: dAuth, body: { data: matchData('m_disp', 't_disp') } });
+  check('entry PUT match (create) -> 200', r.status === 200);
+  r = await entryCall(entryScore, 'PUT', '/api/scores/m_disp', { matchId: 'm_disp' },
+    { headers: dAuth, body: { data: scoreData('m_disp', 1), redo: [], expectedVersion: 0 } });
+  check('entry PUT score -> version 1', r.status === 200 && r.json.version === 1);
+  r = await entryCall(entryScore, 'GET', '/api/scores/m_disp', { matchId: 'm_disp' });
+  check('entry GET score (public) -> 200', r.status === 200 && r.json.version === 1);
+  r = await entryCall(entryResetScore, 'POST', '/api/matches/m_disp/reset-score', { id: 'm_disp' },
+    { headers: dAuth, body: {} });
+  check('entry reset-score -> 200', r.status === 200 && r.json.match.status === 'upcoming');
+  r = await entryCall(entrySingle, 'PUT', '/api/settings', { action: 'settings' },
+    { headers: dAuth, body: { data: { squadSize: 11 } } });
+  check('entry PUT settings -> 200', r.status === 200);
+  r = await entryCall(entrySingle, 'GET', '/api/state', { action: 'state' }, { headers: dAuth });
+  check('entry state -> 200 with epoch', r.status === 200 && r.json.epoch != null);
   var dEpoch = r.json.epoch;
-  r = await httpCall('GET', '/api/changes?since=1970-01-01T00:00:00.000Z&epoch=' + encodeURIComponent(dEpoch));
-  check('dispatch changes keeps ?since=&epoch= -> 200', r.status === 200 && !r.json.epochChanged);
-  r = await httpCall('GET', '/api/export?tournamentId=t_disp', { headers: dAuth });
-  check('dispatch export keeps ?tournamentId= -> 200', r.status === 200 && r.json.kind === 'tournament');
-  r = await httpCall('DELETE', '/api/users/' + dispUserId, { headers: dAuth });
-  check('dispatch DELETE user -> 200', r.status === 200);
-  r = await httpCall('DELETE', '/api/matches/m_disp', { headers: dAuth });
-  check('dispatch DELETE match -> 200', r.status === 200);
-  r = await httpCall('DELETE', '/api/tournaments/t_disp', { headers: dAuth });
-  check('dispatch DELETE tournament -> 200', r.status === 200);
-  r = await httpCall('POST', '/api/activity', { headers: dAuth, body: { action: 'dispatch.test', details: 'via catch-all' } });
-  check('dispatch POST activity -> 200', r.status === 200);
-  r = await httpCall('GET', '/api/activity', { headers: dAuth });
-  check('dispatch GET activity -> 200', r.status === 200 && r.json.activity.some(function (e) { return e.action === 'dispatch.test'; }));
+  var dWatermark = r.json.serverTime;
+
+  section('Changes watermark robustness (live 500 regression)');
+  check('normalizeSince(0 string) -> epoch', Db.normalizeSince('0') === '1970-01-01T00:00:00.000Z');
+  check('normalizeSince(0 number) -> epoch', Db.normalizeSince(0) === '1970-01-01T00:00:00.000Z');
+  check('normalizeSince(garbage) -> epoch', Db.normalizeSince('not-a-date') === '1970-01-01T00:00:00.000Z');
+  check('normalizeSince(missing) -> epoch', Db.normalizeSince(undefined) === '1970-01-01T00:00:00.000Z');
+  check('normalizeSince(ISO) canonicalizes',
+    Db.normalizeSince('2026-12-07T05:00:00+06:00') === '2026-12-06T23:00:00.000Z');
+  r = await entryCall(entrySingle, 'GET', '/api/changes?since=0&epoch=' + encodeURIComponent(dEpoch), { action: 'changes' });
+  check('entry changes since=0 -> 200 full payload',
+    r.status === 200 && !r.json.epochChanged && r.json.tournaments.some(function (t) { return t.id === 't_disp'; }));
+  r = await entryCall(entrySingle, 'GET', '/api/changes?since=not-a-date', { action: 'changes' });
+  check('entry changes malformed since, missing epoch -> 200', r.status === 200 && !r.json.epochChanged);
+  r = await entryCall(entrySingle, 'GET', '/api/changes?since=' + encodeURIComponent(dWatermark) + '&epoch=' + encodeURIComponent(dEpoch), { action: 'changes' });
+  check('entry changes real watermark -> 200', r.status === 200 && !r.json.epochChanged);
+  var wm2 = r.json.serverTime;
+  r = await entryCall(entryTournament, 'PUT', '/api/tournaments/t_disp4', { id: 't_disp4' },
+    { headers: dAuth, body: { data: tournamentData('t_disp4', 'Watermark Cup') } });
+  check('entry PUT tournament after watermark -> 200', r.status === 200);
+  r = await entryCall(entrySingle, 'GET', '/api/changes?since=' + encodeURIComponent(wm2) + '&epoch=' + encodeURIComponent(dEpoch), { action: 'changes' });
+  check('entry changes returns only newer tournament',
+    r.status === 200 && r.json.tournaments.length === 1 && r.json.tournaments[0].id === 't_disp4');
+  r = await call(H.changes, { query: { since: '0' } });
+  check('handler changes since=0 -> 200', r.status === 200 && r.json.ok === true);
+
+  section('Neon SQL watermark binding (fake sql)');
+  var sqlCalls = [];
+  function fakeSql(strings) {
+    var vals = Array.prototype.slice.call(arguments, 1);
+    var text = strings.join('?');
+    sqlCalls.push({ text: text, vals: vals });
+    if (text.indexOf('to_regclass') !== -1) return Promise.resolve([{ t: 'meta' }]);
+    return Promise.resolve([]);
+  }
+  var ndb = Db.createNeonDb(fakeSql);
+  await ndb.listTournamentsSince('0');
+  var lastCall = sqlCalls[sqlCalls.length - 1];
+  check('Neon listTournamentsSince binds epoch ISO + cast for since=0',
+    lastCall.vals[0] === '1970-01-01T00:00:00.000Z' && lastCall.text.indexOf('::timestamptz') !== -1);
+  await ndb.listMatchesSince('garbage');
+  lastCall = sqlCalls[sqlCalls.length - 1];
+  check('Neon listMatchesSince binds epoch ISO for garbage',
+    lastCall.vals[0] === '1970-01-01T00:00:00.000Z');
+  sqlCalls.length = 0;
+  await ndb.listScoreChangesSince(0);
+  check('Neon listScoreChangesSince binds epoch ISO on all 3 queries',
+    sqlCalls.length === 3 && sqlCalls.every(function (c) { return c.vals[0] === '1970-01-01T00:00:00.000Z'; }));
+  await ndb.listTombstonesSince('2026-12-07T05:00:00+06:00');
+  lastCall = sqlCalls[sqlCalls.length - 1];
+  check('Neon listTombstonesSince canonicalizes offset ISO',
+    lastCall.vals[0] === '2026-12-06T23:00:00.000Z');
+  await ndb.listActivitySince(undefined);
+  lastCall = sqlCalls[sqlCalls.length - 1];
+  check('Neon listActivitySince binds epoch ISO when missing',
+    lastCall.vals[0] === '1970-01-01T00:00:00.000Z');
+  sqlCalls.length = 0;
+  await ndb.putTournament({ id: 't_sql', ownerId: 'u1' }, '0');
+  lastCall = sqlCalls[sqlCalls.length - 1];
+  check('Neon putTournament never binds raw 0 as timestamptz',
+    lastCall.vals[3] !== '0' && !isNaN(Date.parse(lastCall.vals[3])) && lastCall.text.indexOf('::timestamptz') !== -1);
+  sqlCalls.length = 0;
+  var sqlScoreRes = await ndb.putScore('m_sql', { matchId: 'm_sql' }, 'not-a-number', null, 'garbage');
+  var insertCall = sqlCalls.filter(function (c) { return c.text.indexOf('INSERT INTO scores') !== -1; })[0];
+  check('Neon putScore sanitizes version + stamp params',
+    !!insertCall && insertCall.vals[3] !== 'garbage' && !isNaN(Date.parse(insertCall.vals[3])) && sqlScoreRes.ok === false);
+
+  section('Grouped entry cleanup paths');
+  r = await entryCall(entrySingle, 'GET', '/api/export?tournamentId=t_disp', { action: 'export' }, { headers: dAuth });
+  check('entry export keeps ?tournamentId= -> 200', r.status === 200 && r.json.kind === 'tournament');
+  r = await entryCall(entryUser, 'DELETE', '/api/users/' + dispUserId, { id: dispUserId }, { headers: dAuth });
+  check('entry DELETE user -> 200', r.status === 200);
+  r = await entryCall(entryMatch, 'DELETE', '/api/matches/m_disp', { id: 'm_disp' }, { headers: dAuth });
+  check('entry DELETE match -> 200', r.status === 200);
+  r = await entryCall(entryTournament, 'DELETE', '/api/tournaments/t_disp', { id: 't_disp' }, { headers: dAuth });
+  check('entry DELETE tournament -> 200', r.status === 200);
+  r = await entryCall(entrySingle, 'POST', '/api/activity', { action: 'activity' },
+    { headers: dAuth, body: { action: 'dispatch.test', details: 'via grouped entry' } });
+  check('entry POST activity -> 200', r.status === 200);
+  r = await entryCall(entrySingle, 'GET', '/api/activity', { action: 'activity' }, { headers: dAuth });
+  check('entry GET activity -> 200', r.status === 200 && r.json.activity.some(function (e) { return e.action === 'dispatch.test'; }));
 
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);

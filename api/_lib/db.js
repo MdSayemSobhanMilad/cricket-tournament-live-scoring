@@ -38,6 +38,58 @@ function toISO(v) {
 function clone(o) { return o == null ? o : JSON.parse(JSON.stringify(o)); }
 function msOf(iso) { var t = Date.parse(iso || ''); return isNaN(t) ? 0 : t; }
 
+/* Watermark / timestamp hardening.
+ *
+ * Root cause of the live /api/changes 500: JavaScript's Date.parse
+ * accepts '0' (it yields 2000-01-01), so a raw client watermark of
+ * '0' passed the handler's isNaN check and reached Postgres, which
+ * rejects '0' as timestamptz input. Every watermark is therefore
+ * canonicalized to an ISO string here before it can reach SQL, and
+ * the Neon queries additionally cast with ::timestamptz. Client
+ * input can never produce a 500: anything unparseable (or a
+ * non-positive number) means "from the beginning" (epoch), which
+ * the polling client reconciles like a full sync.
+ */
+var EPOCH_ISO = '1970-01-01T00:00:00.000Z';
+function dateFromNumeric(n) {
+  if (!isFinite(n) || n <= 0) return null;
+  var ms = n >= 1e12 ? n : (n >= 1e9 ? n * 1000 : null);
+  if (ms == null) return null;
+  var d = new Date(ms);
+  return isNaN(d) ? null : d;
+}
+function dateFromValue(value) {
+  if (value == null || value === '') return null;
+  if (value instanceof Date) return isNaN(value) ? null : value;
+  if (typeof value === 'number') return dateFromNumeric(value);
+  var s = String(value).trim();
+  if (!s) return null;
+  if (/^-?\d+(\.\d+)?$/.test(s)) return dateFromNumeric(Number(s));
+  var t = Date.parse(s);
+  return isNaN(t) ? null : new Date(t);
+}
+function normalizeSince(value) {
+  var d = dateFromValue(value);
+  return d ? d.toISOString() : EPOCH_ISO;
+}
+/* For writes: a valid timestamp keeps its instant (canonical ISO);
+ * anything else falls back to now, so imported/malformed stamps
+ * cannot fail a timestamptz column either. */
+function normalizeTimestamp(value) {
+  var d = dateFromValue(value);
+  return d ? d.toISOString() : nowISO();
+}
+function safeVersion(v) {
+  var n = Number(v);
+  return isFinite(n) && n > 0 ? Math.floor(n) : 0;
+}
+function safeLimit(v, def) {
+  var n = Number(v);
+  if (!isFinite(n) || n <= 0) return def || 200;
+  return Math.min(1000, Math.max(1, Math.floor(n)));
+}
+function hasId(v) { return v != null && v !== ''; }
+
 /* ================= Neon implementation ================= */
 
 function createNeonDb(sql) {
@@ -114,8 +166,10 @@ function createNeonDb(sql) {
       return rows.map(userRow);
     },
     insertUser: async function (u) {
+      if (!u || !hasId(u.id)) return null;
+      var username = String(u.username || '');
       await sql`INSERT INTO users (id, username, display_name, password_hash, role, active, created_at)
-        VALUES (${u.id}, ${u.username}, ${u.displayName}, ${u.passwordHash}, ${u.role}, ${u.active}, ${u.createdAt})`;
+        VALUES (${u.id}, ${username}, ${String(u.displayName || username)}, ${String(u.passwordHash || '')}, ${u.role === 'admin' ? 'admin' : 'user'}, ${u.active !== false}, ${normalizeTimestamp(u.createdAt)}::timestamptz)`;
       return u;
     },
     updateUser: async function (id, fields) {
@@ -143,12 +197,13 @@ function createNeonDb(sql) {
       return rows.map(entityRow);
     },
     listTournamentsSince: async function (since) {
-      var rows = await sql`SELECT * FROM tournaments WHERE updated_at >= ${since} ORDER BY updated_at ASC`;
+      var rows = await sql`SELECT * FROM tournaments WHERE updated_at >= ${normalizeSince(since)}::timestamptz ORDER BY updated_at ASC`;
       return rows.map(entityRow);
     },
     putTournament: async function (data, stamp) {
+      if (!data || !hasId(data.id)) return null;
       var rows = await sql`INSERT INTO tournaments (id, owner_id, data, updated_at)
-        VALUES (${data.id}, ${data.ownerId || null}, ${JSON.stringify(data)}::jsonb, ${stamp})
+        VALUES (${data.id}, ${data.ownerId || null}, ${JSON.stringify(data)}::jsonb, ${normalizeTimestamp(stamp)}::timestamptz)
         ON CONFLICT (id) DO UPDATE SET owner_id = EXCLUDED.owner_id, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
         RETURNING *`;
       return entityRow(rows[0]);
@@ -165,7 +220,7 @@ function createNeonDb(sql) {
       return rows.map(entityRow);
     },
     listMatchesSince: async function (since) {
-      var rows = await sql`SELECT * FROM matches WHERE updated_at >= ${since} ORDER BY updated_at ASC`;
+      var rows = await sql`SELECT * FROM matches WHERE updated_at >= ${normalizeSince(since)}::timestamptz ORDER BY updated_at ASC`;
       return rows.map(entityRow);
     },
     listMatchesByTournament: async function (tournamentId) {
@@ -173,8 +228,9 @@ function createNeonDb(sql) {
       return rows.map(entityRow);
     },
     putMatch: async function (data, stamp) {
+      if (!data || !hasId(data.id)) return null;
       var rows = await sql`INSERT INTO matches (id, tournament_id, data, updated_at)
-        VALUES (${data.id}, ${data.tournamentId || null}, ${JSON.stringify(data)}::jsonb, ${stamp})
+        VALUES (${data.id}, ${data.tournamentId || null}, ${JSON.stringify(data)}::jsonb, ${normalizeTimestamp(stamp)}::timestamptz)
         ON CONFLICT (id) DO UPDATE SET tournament_id = EXCLUDED.tournament_id, data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
         RETURNING *`;
       return entityRow(rows[0]);
@@ -189,13 +245,15 @@ function createNeonDb(sql) {
       return scoreRow(rows[0]);
     },
     putScore: async function (matchId, data, expectedVersion, updatedBy, stamp) {
-      var expected = expectedVersion == null ? 0 : Number(expectedVersion);
+      if (!hasId(matchId)) return { ok: false, currentVersion: 0 };
+      var expected = safeVersion(expectedVersion);
+      var stampIso = normalizeTimestamp(stamp);
       var cur = await this.getScore(matchId);
       if (!cur) {
         if (expected > 0) return { ok: false, currentVersion: 0 };
         try {
           var ins = await sql`INSERT INTO scores (match_id, data, version, updated_by, updated_at)
-            VALUES (${matchId}, ${JSON.stringify(data)}::jsonb, 1, ${updatedBy || null}, ${stamp})
+            VALUES (${matchId}, ${JSON.stringify(data)}::jsonb, 1, ${updatedBy || null}, ${stampIso}::timestamptz)
             RETURNING version, updated_at`;
           return { ok: true, version: ins[0].version, updatedAt: toISO(ins[0].updated_at) };
         } catch (e) { // lost an insert race
@@ -205,7 +263,7 @@ function createNeonDb(sql) {
       }
       if (cur.version !== expected) return { ok: false, currentVersion: cur.version };
       var upd = await sql`UPDATE scores SET data = ${JSON.stringify(data)}::jsonb,
-        version = version + 1, updated_by = ${updatedBy || null}, updated_at = ${stamp}
+        version = version + 1, updated_by = ${updatedBy || null}, updated_at = ${stampIso}::timestamptz
         WHERE match_id = ${matchId} AND version = ${expected}
         RETURNING version, updated_at`;
       if (!upd.length) {
@@ -215,7 +273,8 @@ function createNeonDb(sql) {
       return { ok: true, version: upd[0].version, updatedAt: toISO(upd[0].updated_at) };
     },
     deleteScore: async function (matchId, expectedVersion) {
-      var expected = expectedVersion == null ? 0 : Number(expectedVersion);
+      if (!hasId(matchId)) return { ok: false, currentVersion: 0 };
+      var expected = safeVersion(expectedVersion);
       var cur = await this.getScore(matchId);
       if (!cur) return expected > 0 ? { ok: false, currentVersion: 0 } : { ok: true, version: 0 };
       if (cur.version !== expected) return { ok: false, currentVersion: cur.version };
@@ -241,9 +300,10 @@ function createNeonDb(sql) {
      * updatedBy}) for matches whose score or redo changed since `since`,
      * including score deletions (data null). */
     listScoreChangesSince: async function (since) {
-      var changed = await sql`SELECT * FROM scores WHERE updated_at >= ${since}`;
-      var redoChanged = await sql`SELECT * FROM redo_stacks WHERE updated_at >= ${since}`;
-      var tombs = await sql`SELECT * FROM tombstones WHERE kind = 'score' AND at >= ${since}`;
+      var sinceIso = normalizeSince(since);
+      var changed = await sql`SELECT * FROM scores WHERE updated_at >= ${sinceIso}::timestamptz`;
+      var redoChanged = await sql`SELECT * FROM redo_stacks WHERE updated_at >= ${sinceIso}::timestamptz`;
+      var tombs = await sql`SELECT * FROM tombstones WHERE kind = 'score' AND at >= ${sinceIso}::timestamptz`;
       var ids = {};
       changed.forEach(function (r) { ids[r.match_id] = true; });
       redoChanged.forEach(function (r) { ids[r.match_id] = true; });
@@ -265,9 +325,10 @@ function createNeonDb(sql) {
       return rows.length ? redoStackOf(rows[0].data) : [];
     },
     putRedo: async function (matchId, stack, stamp) {
+      if (!hasId(matchId)) return;
       if (!stack || !stack.length) { await this.deleteRedo(matchId); return; }
       await sql`INSERT INTO redo_stacks (match_id, data, updated_at)
-        VALUES (${matchId}, ${JSON.stringify({ matchId: matchId, stack: stack })}::jsonb, ${stamp})
+        VALUES (${matchId}, ${JSON.stringify({ matchId: matchId, stack: stack })}::jsonb, ${normalizeTimestamp(stamp)}::timestamptz)
         ON CONFLICT (match_id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at`;
     },
     deleteRedo: async function (matchId) {
@@ -281,7 +342,7 @@ function createNeonDb(sql) {
     },
     putSettings: async function (data, stamp) {
       var rows = await sql`INSERT INTO settings (id, data, updated_at)
-        VALUES (1, ${JSON.stringify(data)}::jsonb, ${stamp})
+        VALUES (1, ${JSON.stringify(data)}::jsonb, ${normalizeTimestamp(stamp)}::timestamptz)
         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at
         RETURNING updated_at`;
       return { data: data, updatedAt: toISO(rows[0].updated_at) };
@@ -289,31 +350,35 @@ function createNeonDb(sql) {
 
     /* activity */
     insertActivity: async function (entry) {
+      entry = entry || {};
+      var id = hasId(entry.id) ? String(entry.id)
+        : 'act_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 9);
       await sql`INSERT INTO activity_log (id, at, user_id, action, details)
-        VALUES (${entry.id}, ${entry.at}, ${entry.userId || null}, ${entry.action}, ${entry.details || ''})
+        VALUES (${id}, ${normalizeTimestamp(entry.at)}::timestamptz, ${entry.userId || null}, ${String(entry.action || '')}, ${String(entry.details || '')})
         ON CONFLICT (id) DO NOTHING`;
       await sql`DELETE FROM activity_log WHERE id IN
         (SELECT id FROM activity_log ORDER BY at DESC OFFSET 1000)`;
       return entry;
     },
     listActivity: async function (limit) {
-      var rows = await sql`SELECT * FROM activity_log ORDER BY at DESC LIMIT ${limit || 200}`;
+      var rows = await sql`SELECT * FROM activity_log ORDER BY at DESC LIMIT ${safeLimit(limit, 200)}`;
       return rows.map(activityRow);
     },
     listActivitySince: async function (since) {
-      var rows = await sql`SELECT * FROM activity_log WHERE at >= ${since} ORDER BY at ASC`;
+      var rows = await sql`SELECT * FROM activity_log WHERE at >= ${normalizeSince(since)}::timestamptz ORDER BY at ASC`;
       return rows.map(activityRow);
     },
 
     /* tombstones */
     addTombstone: async function (id, kind, stamp) {
-      await sql`INSERT INTO tombstones (id, kind, at) VALUES (${id}, ${kind}, ${stamp})
+      if (!hasId(id) || !hasId(kind)) return;
+      await sql`INSERT INTO tombstones (id, kind, at) VALUES (${id}, ${kind}, ${normalizeTimestamp(stamp)}::timestamptz)
         ON CONFLICT (id, kind) DO UPDATE SET at = EXCLUDED.at`;
       var cutoff = new Date(Date.now() - 7 * 24 * 3600 * 1000).toISOString();
-      await sql`DELETE FROM tombstones WHERE at < ${cutoff}`;
+      await sql`DELETE FROM tombstones WHERE at < ${cutoff}::timestamptz`;
     },
     listTombstonesSince: async function (since) {
-      var rows = await sql`SELECT * FROM tombstones WHERE at >= ${since} ORDER BY at ASC`;
+      var rows = await sql`SELECT * FROM tombstones WHERE at >= ${normalizeSince(since)}::timestamptz ORDER BY at ASC`;
       return rows.map(function (r) { return { id: r.id, kind: r.kind, at: toISO(r.at) }; });
     },
 
@@ -369,7 +434,7 @@ function createMemoryDb() {
 
   function ent(m, id) { var r = m.get(id); return r ? clone(r) : null; }
   function sinceList(map, since) {
-    var t = msOf(since);
+    var t = msOf(normalizeSince(since));
     return Array.from(map.values()).filter(function (r) { return msOf(r.updatedAt) >= t; })
       .sort(function (a, b) { return msOf(a.updatedAt) - msOf(b.updatedAt); }).map(clone);
   }
@@ -390,10 +455,19 @@ function createMemoryDb() {
       return Array.from(users.values()).sort(function (a, b) { return msOf(a.createdAt) - msOf(b.createdAt); }).map(clone);
     },
     insertUser: async function (u) {
+      if (!u || !hasId(u.id)) return null;
+      var username = String(u.username || '');
       var dup = false;
-      users.forEach(function (x) { if (x.username.toLowerCase() === u.username.toLowerCase()) dup = true; });
+      users.forEach(function (x) { if (String(x.username || '').toLowerCase() === username.toLowerCase()) dup = true; });
       if (dup) { var e = new Error('duplicate username'); e.code = '23505'; throw e; }
-      users.set(u.id, clone(u)); return clone(u);
+      var stored = clone(u);
+      stored.username = username;
+      stored.displayName = String(u.displayName || username);
+      stored.passwordHash = String(u.passwordHash || '');
+      stored.role = u.role === 'admin' ? 'admin' : 'user';
+      stored.active = u.active !== false;
+      stored.createdAt = normalizeTimestamp(u.createdAt);
+      users.set(u.id, stored); return clone(stored);
     },
     updateUser: async function (id, fields) {
       var cur = users.get(id); if (!cur) return null;
@@ -409,7 +483,8 @@ function createMemoryDb() {
     listTournaments: async function () { return Array.from(tournaments.values()).map(clone); },
     listTournamentsSince: async function (since) { return sinceList(tournaments, since); },
     putTournament: async function (data, stamp) {
-      var row = { id: data.id, ownerId: data.ownerId || null, tournamentId: null, data: clone(data), updatedAt: stamp };
+      if (!data || !hasId(data.id)) return null;
+      var row = { id: data.id, ownerId: data.ownerId || null, tournamentId: null, data: clone(data), updatedAt: normalizeTimestamp(stamp) };
       tournaments.set(data.id, row); return clone(row);
     },
     deleteTournament: async function (id) { tournaments.delete(id); },
@@ -421,26 +496,30 @@ function createMemoryDb() {
       return Array.from(matches.values()).filter(function (m) { return m.tournamentId === tid; }).map(clone);
     },
     putMatch: async function (data, stamp) {
-      var row = { id: data.id, ownerId: null, tournamentId: data.tournamentId || null, data: clone(data), updatedAt: stamp };
+      if (!data || !hasId(data.id)) return null;
+      var row = { id: data.id, ownerId: null, tournamentId: data.tournamentId || null, data: clone(data), updatedAt: normalizeTimestamp(stamp) };
       matches.set(data.id, row); return clone(row);
     },
     deleteMatch: async function (id) { matches.delete(id); },
 
     getScore: async function (matchId) { return ent(scores, matchId); },
     putScore: async function (matchId, data, expectedVersion, updatedBy, stamp) {
-      var expected = expectedVersion == null ? 0 : Number(expectedVersion);
+      if (!hasId(matchId)) return { ok: false, currentVersion: 0 };
+      var expected = safeVersion(expectedVersion);
+      var stampIso = normalizeTimestamp(stamp);
       var cur = scores.get(matchId);
       if (!cur) {
         if (expected > 0) return { ok: false, currentVersion: 0 };
-        scores.set(matchId, { matchId: matchId, data: clone(data), version: 1, updatedBy: updatedBy || null, updatedAt: stamp });
-        return { ok: true, version: 1, updatedAt: stamp };
+        scores.set(matchId, { matchId: matchId, data: clone(data), version: 1, updatedBy: updatedBy || null, updatedAt: stampIso });
+        return { ok: true, version: 1, updatedAt: stampIso };
       }
       if (cur.version !== expected) return { ok: false, currentVersion: cur.version };
-      cur.data = clone(data); cur.version += 1; cur.updatedBy = updatedBy || null; cur.updatedAt = stamp;
-      return { ok: true, version: cur.version, updatedAt: stamp };
+      cur.data = clone(data); cur.version += 1; cur.updatedBy = updatedBy || null; cur.updatedAt = stampIso;
+      return { ok: true, version: cur.version, updatedAt: stampIso };
     },
     deleteScore: async function (matchId, expectedVersion) {
-      var expected = expectedVersion == null ? 0 : Number(expectedVersion);
+      if (!hasId(matchId)) return { ok: false, currentVersion: 0 };
+      var expected = safeVersion(expectedVersion);
       var cur = scores.get(matchId);
       if (!cur) return expected > 0 ? { ok: false, currentVersion: 0 } : { ok: true, version: 0 };
       if (cur.version !== expected) return { ok: false, currentVersion: cur.version };
@@ -457,7 +536,7 @@ function createMemoryDb() {
         }));
     },
     listScoreChangesSince: async function (since) {
-      var t = msOf(since), ids = {};
+      var t = msOf(normalizeSince(since)), ids = {};
       scores.forEach(function (s) { if (msOf(s.updatedAt) >= t) ids[s.matchId] = true; });
       redos.forEach(function (r) { if (msOf(r.updatedAt) >= t) ids[r.matchId] = true; });
       tombstones.forEach(function (tb) { if (tb.kind === 'score' && msOf(tb.at) >= t) ids[tb.id] = true; });
@@ -476,14 +555,15 @@ function createMemoryDb() {
       return r ? clone(redoStackOf(r.data)) : [];
     },
     putRedo: async function (matchId, stack, stamp) {
+      if (!hasId(matchId)) return;
       if (!stack || !stack.length) { redos.delete(matchId); return; }
-      redos.set(matchId, { matchId: matchId, data: { matchId: matchId, stack: clone(stack) }, updatedAt: stamp });
+      redos.set(matchId, { matchId: matchId, data: { matchId: matchId, stack: clone(stack) }, updatedAt: normalizeTimestamp(stamp) });
     },
     deleteRedo: async function (matchId) { redos.delete(matchId); },
 
     getSettings: async function () { return settingsRow ? clone(settingsRow) : null; },
     putSettings: async function (data, stamp) {
-      settingsRow = { data: clone(data), updatedAt: stamp };
+      settingsRow = { data: clone(data), updatedAt: normalizeTimestamp(stamp) };
       return clone(settingsRow);
     },
 
@@ -495,21 +575,22 @@ function createMemoryDb() {
     },
     listActivity: async function (limit) {
       return activity.slice().sort(function (a, b) { return msOf(b.at) - msOf(a.at); })
-        .slice(0, limit || 200).map(clone);
+        .slice(0, safeLimit(limit, 200)).map(clone);
     },
     listActivitySince: async function (since) {
-      var t = msOf(since);
+      var t = msOf(normalizeSince(since));
       return activity.filter(function (e) { return msOf(e.at) >= t; })
         .sort(function (a, b) { return msOf(a.at) - msOf(b.at); }).map(clone);
     },
 
     addTombstone: async function (id, kind, stamp) {
-      tombstones.set(id + '|' + kind, { id: id, kind: kind, at: stamp });
+      if (!hasId(id) || !hasId(kind)) return;
+      tombstones.set(id + '|' + kind, { id: id, kind: kind, at: normalizeTimestamp(stamp) });
       var cutoff = Date.now() - 7 * 24 * 3600 * 1000;
       tombstones.forEach(function (tb, k) { if (msOf(tb.at) < cutoff) tombstones.delete(k); });
     },
     listTombstonesSince: async function (since) {
-      var t = msOf(since);
+      var t = msOf(normalizeSince(since));
       return Array.from(tombstones.values()).filter(function (tb) { return msOf(tb.at) >= t; })
         .sort(function (a, b) { return msOf(a.at) - msOf(b.at); }).map(clone);
     },
@@ -540,4 +621,5 @@ function setDbForTests(db) { _testDb = db; }
 function getDb() { return _testDb || defaultDb(); }
 
 module.exports = { createNeonDb: createNeonDb, createMemoryDb: createMemoryDb,
-  getDb: getDb, setDbForTests: setDbForTests, nowISO: nowISO, toISO: toISO, clone: clone };
+  getDb: getDb, setDbForTests: setDbForTests, nowISO: nowISO, toISO: toISO, clone: clone,
+  normalizeSince: normalizeSince, normalizeTimestamp: normalizeTimestamp };

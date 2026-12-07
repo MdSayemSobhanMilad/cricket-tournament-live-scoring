@@ -28,6 +28,7 @@ var Permissions = require('../../js/permissions.js');
 var Settings = require('../../js/settings.js');
 var Auth = require('./auth.js');
 var clone = require('./db.js').clone;
+var normalizeSince = require('./db.js').normalizeSince;
 
 function ok(json) { return { status: 200, json: json }; }
 function err(status, error, extra) {
@@ -201,8 +202,12 @@ async function changes(ctx) {
     return ok({ ok: true, epochChanged: true, epoch: epoch, serverTime: db.now(),
       authenticated: !!user });
   }
-  var since = (ctx.query && ctx.query.since) || '1970-01-01T00:00:00.000Z';
-  if (isNaN(Date.parse(since))) since = '1970-01-01T00:00:00.000Z';
+  /* Canonicalize the watermark before any DB comparison: raw client
+   * values like '0' parse as valid dates in JS but are invalid
+   * timestamptz input for Postgres (the live /api/changes 500).
+   * normalizeSince maps anything unusable to the epoch, so a bad
+   * watermark yields a full-sync payload, never a 500. */
+  var since = normalizeSince(ctx.query && ctx.query.since);
   var visibleIds = await visibleTournamentIds(db, user);
   var tournaments = (await db.listTournamentsSince(since))
     .filter(function (r) { return visibleIds[r.id]; })

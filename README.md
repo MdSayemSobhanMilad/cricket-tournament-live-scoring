@@ -46,11 +46,19 @@ One-time setup, about five minutes:
    *Import & replace dataset*. Passwords keep working (legacy local hashes
    are upgraded to bcrypt on first login).
 
-The whole API ships as **one** serverless function
-(`api/[...path].js`, a catch-all dispatcher over `api/_lib/handlers.js`),
-so the deployment stays within Vercel's Hobby-plan limit of 12
-Serverless Functions per deployment — no paid plan needed. All
-`/api/*` URLs behave exactly as listed below.
+The whole API ships as **nine grouped** serverless functions
+(`api/[action].js`, `api/auth/[action].js`, `api/tournaments/[id].js`,
+`api/tournaments/[id]/assignments.js`,
+`api/tournaments/[id]/assignments/[userId].js`, `api/matches/[id].js`,
+`api/matches/[id]/reset-score.js`, `api/scores/[matchId].js`,
+`api/users/[id].js`), each a thin entry delegating to the shared
+dispatcher in `api/_lib/dispatch.js` over `api/_lib/handlers.js`.
+Nine functions stay within Vercel's Hobby-plan limit of 12 Serverless
+Functions per deployment — no paid plan needed. (An earlier
+single catch-all, `api/[...path].js`, was replaced after production
+showed Vercel's non-framework catch-all only matching
+single-segment paths, which broke `/api/auth/login`.) All `/api/*`
+URLs behave exactly as listed below.
 
 Cloud notes: live updates poll every ~2.5 seconds, so spectators see a new
 ball within a few seconds. Two scorers can score the same match from
@@ -399,8 +407,14 @@ js/pdf.js                   Hand-written PDF scorecard generator (pure, Node-tes
 js/config.js                Backend config (API base, probe timeout, poll interval)
 js/backend.js               Local/cloud data backend: mode detect, cloud cache + polling, version-checked score writes with 409 recompute
 js/app.js                   Router, all views, scoring UI, toasts/modals
-api/[...path].js            Single catch-all Vercel function dispatching every /api/* route (Hobby 12-function limit)
-api/                        Vercel serverless API (Node, CommonJS)
+api/[action].js             Single-segment routes (health/setup/state/changes/settings/export/import/reset/activity/users)
+api/auth/[action].js        Auth routes (login/me/change-password)
+api/tournaments/[id].js     PUT/DELETE tournament (+ assignments.js, assignments/[userId].js)
+api/matches/[id].js         PUT/DELETE match (+ [id]/reset-score.js)
+api/scores/[matchId].js     GET/PUT score (version-checked)
+api/users/[id].js           PUT/DELETE user (admin)
+api/                        Vercel serverless API (Node, CommonJS) — 9 functions, Hobby-limit safe
+api/_lib/dispatch.js        Shared routing for the grouped entry files (params, 404/405, setup exemptions)
 api/_lib/db.js              Neon Postgres + in-memory test double (JSONB documents, version-checked scores, tombstones)
 api/_lib/auth.js            bcrypt passwords (legacy FNV upgrade), JWT sessions with dataset epoch
 api/_lib/handlers.js        All endpoint logic; re-checks permissions via js/permissions.js
@@ -414,7 +428,7 @@ tests/api.test.js           Node tests for the cloud API handlers vs in-memory D
 package.json                API dependencies (@neondatabase/serverless, bcryptjs, jsonwebtoken) + npm test
 vercel.json                 Vercel function config + no-store API headers
 .env.example                DATABASE_URL / JWT_SECRET / SETUP_TOKEN reference
-docs/SRS.md                 Software Requirements Specification (v2.0.1, incl. cloud API)
+docs/SRS.md                 Software Requirements Specification (v2.0.2, incl. cloud API)
 README.md                   This file
 ```
 
@@ -441,9 +455,9 @@ Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|
 npm test
 ```
 
-runs all six suites (197 tests): scoring (20), storage (36), stats (7),
-scroll (5), pdf (7), and the cloud API (122, including catch-all
-routing tests). Individual suites:
+runs all six suites (222 tests): scoring (20), storage (36), stats (7),
+scroll (5), pdf (7), and the cloud API (147, including grouped
+file-routing simulation and watermark-robustness regression tests). Individual suites:
 `node tests/<name>.test.js`.
 
 API tests run the real handlers against an in-memory database: setup
