@@ -241,7 +241,7 @@
     return roleLabel(user, tournament);
   }
 
-  global.Permissions = { can: can, isAdmin: isAdmin, tournamentRole: tournamentRole,
+  var api = { can: can, isAdmin: isAdmin, tournamentRole: tournamentRole,
     canViewTournament: canViewTournament, isMatchScorer: isMatchScorer,
     isStandaloneMatch: isStandaloneMatch, standaloneRole: standaloneRole,
     visibleTournaments: visibleTournaments, roleLabel: roleLabel, matchRoleLabel: matchRoleLabel,
@@ -249,4 +249,6 @@
     assignmentRoleLabel: assignmentRoleLabel, isOwnerLevel: isOwnerLevel,
     isOwnerLevelRole: isOwnerLevelRole, isOrganizerRole: isOrganizerRole,
     canManageAssignment: canManageAssignment };
+  global.Permissions = api;
+  if (typeof module !== 'undefined' && module.exports) module.exports = api;
 })(typeof window !== 'undefined' ? window : globalThis);

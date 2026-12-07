@@ -275,16 +275,108 @@
     saveRedo(matchId, stack);
   }
 
+  /* ---------------- Pure score operations ----------------
+   * Storage-independent transforms over (score, redoStack, matchStatus).
+   * The local functions below apply them to localStorage; the cloud
+   * backend (js/backend.js) applies them to its server cache and PUTs
+   * the result, recomputing against fresh state after a 409. Inputs are
+   * never mutated. On success they return newScore (null = delete the
+   * score record), newRedo, and newMatchStatus (null = unchanged).
+   * Permission/conflict/completed guards stay with the callers.
+   */
+  function deepClone(x) { return x == null ? x : JSON.parse(JSON.stringify(x)); }
+  var scoreOps = {
+    applyAppendBall: function (score, redoStack, ball) {
+      if (!score || !score.innings || !score.innings.length) return { ok: false, reason: 'no-score' };
+      var s = deepClone(score);
+      s.innings[s.currentInnings].balls.push(deepClone(ball));
+      return { ok: true, newScore: s, newRedo: [], newMatchStatus: null,
+        ballsRemaining: ballCount(s) };
+    },
+    applyAppendSwap: function (score, redoStack, atISO) {
+      if (!score || !score.innings || !score.innings.length) return { ok: false, reason: 'no-score' };
+      var s = deepClone(score);
+      s.innings[s.currentInnings].balls.push({ type: 'swap', at: atISO });
+      return { ok: true, newScore: s, newRedo: [], newMatchStatus: null,
+        ballsRemaining: ballCount(s), eventsRemaining: eventCount(s) };
+    },
+    applyUndo: function (score, redoStack, matchStatus) {
+      if (!score || !score.innings || !score.innings.length || matchStatus !== 'live') {
+        return { ok: false, reason: 'nothing-to-undo' };
+      }
+      var s = deepClone(score);
+      var snapshotBefore = deepClone(score);
+      var droppedInnings = null, poppedBall = null, endedManuallyWas = false;
+      var inningsReopened = false;
+      if (s.currentInnings > 0 && !(s.innings[s.currentInnings].balls || []).length) {
+        droppedInnings = deepClone(s.innings[s.currentInnings]);
+        s.innings.pop();
+        s.currentInnings = s.innings.length - 1;
+        inningsReopened = true;
+      }
+      var inn = s.innings[s.currentInnings];
+      var changed = inningsReopened;
+      if (inn.balls && inn.balls.length) { poppedBall = inn.balls[inn.balls.length - 1]; inn.balls.pop(); changed = true; }
+      if (inn.endedManually) { endedManuallyWas = true; delete inn.endedManually; inningsReopened = true; changed = true; }
+      if (!changed) return { ok: false, reason: 'nothing-to-undo' };
+      var undoneSwap = isSwapEv(poppedBall);
+      if (eventCount(s) === 0) {
+        return { ok: true, newScore: null, newMatchStatus: 'upcoming',
+          newRedo: (redoStack || []).concat([{ kind: 'restore', score: snapshotBefore }]),
+          ballsRemaining: 0, inningsReopened: inningsReopened,
+          matchResetToUpcoming: true, currentInnings: 0, undoneSwap: undoneSwap };
+      }
+      s.status = 'live';
+      return { ok: true, newScore: s, newMatchStatus: null,
+        newRedo: (redoStack || []).concat([{ kind: 'ball', inningsIndex: s.currentInnings,
+          ball: poppedBall, endedManually: endedManuallyWas, droppedInnings: droppedInnings }]),
+        ballsRemaining: ballCount(s), inningsReopened: inningsReopened,
+        matchResetToUpcoming: false, currentInnings: s.currentInnings, undoneSwap: undoneSwap };
+    },
+    applyRedo: function (score, redoStack, matchStatus) {
+      var stack = deepClone(redoStack || []);
+      if (!stack.length) return { ok: false, reason: 'nothing-to-redo' };
+      var entry = stack[stack.length - 1];
+      var s = deepClone(score);
+      var inningsRestored = false, matchRestarted = false;
+      if (entry.kind === 'restore') {
+        s = deepClone(entry.score);
+        matchRestarted = true;
+        inningsRestored = s.currentInnings > 0;
+      } else {
+        if (!s || !s.innings || !s.innings[entry.inningsIndex]) {
+          return { ok: false, reason: 'nothing-to-redo' };
+        }
+        var inn = s.innings[entry.inningsIndex];
+        if (entry.ball) inn.balls.push(deepClone(entry.ball));
+        if (entry.endedManually) inn.endedManually = true;
+        if (entry.droppedInnings) {
+          s.innings.push(deepClone(entry.droppedInnings));
+          s.currentInnings = s.innings.length - 1;
+          inningsRestored = true;
+        } else {
+          s.currentInnings = entry.inningsIndex;
+        }
+      }
+      stack.pop();
+      s.status = 'live';
+      return { ok: true, newScore: s, newRedo: stack, newMatchStatus: 'live',
+        ballsRemaining: ballCount(s), redoRemaining: stack.length,
+        inningsRestored: inningsRestored, matchRestarted: matchRestarted,
+        currentInnings: s.currentInnings,
+        redoneSwap: entry.kind === 'ball' && isSwapEv(entry.ball) };
+    }
+  };
+
   // Append one scored ball to the current innings and persist. Scoring a
   // new ball is a divergence from any undone timeline, so the redo stack
   // is cleared here — the single place balls enter the record.
   function appendBall(matchId, ball, userId) {
-    var score = loadScore(matchId);
-    if (!score || !score.innings || !score.innings.length) return { ok: false, reason: 'no-score' };
-    score.innings[score.currentInnings].balls.push(ball);
-    clearRedo(matchId);
-    saveScore(score, userId);
-    return { ok: true, ballsRemaining: ballCount(score) };
+    var res = scoreOps.applyAppendBall(loadScore(matchId), loadRedo(matchId), ball);
+    if (!res.ok) return res;
+    saveRedo(matchId, res.newRedo);
+    saveScore(res.newScore, userId);
+    return { ok: true, ballsRemaining: res.ballsRemaining };
   }
 
   // Append a swap-batters event to the current innings and persist.
@@ -292,12 +384,11 @@
   // redo stack is cleared. The caller (UI) validates via
   // Scoring.validateSwap on the derived state before calling.
   function appendSwap(matchId, userId) {
-    var score = loadScore(matchId);
-    if (!score || !score.innings || !score.innings.length) return { ok: false, reason: 'no-score' };
-    score.innings[score.currentInnings].balls.push({ type: 'swap', at: nowISO() });
-    clearRedo(matchId);
-    saveScore(score, userId);
-    return { ok: true, ballsRemaining: ballCount(score), eventsRemaining: eventCount(score) };
+    var res = scoreOps.applyAppendSwap(loadScore(matchId), loadRedo(matchId), nowISO());
+    if (!res.ok) return res;
+    saveRedo(matchId, res.newRedo);
+    saveScore(res.newScore, userId);
+    return { ok: true, ballsRemaining: res.ballsRemaining, eventsRemaining: res.eventsRemaining };
   }
 
   /*
@@ -326,36 +417,14 @@
     if (score && expectedUpdatedAt && score.updatedAt !== expectedUpdatedAt) {
       return { ok: false, reason: 'conflict', updatedBy: score.updatedBy, updatedAt: score.updatedAt };
     }
-    var entry = stack[stack.length - 1];
-    var inningsRestored = false, matchRestarted = false;
-    if (entry.kind === 'restore') {
-      score = JSON.parse(JSON.stringify(entry.score));
-      matchRestarted = true;
-      inningsRestored = score.currentInnings > 0;
-    } else {
-      if (!score || !score.innings || !score.innings[entry.inningsIndex]) {
-        return { ok: false, reason: 'nothing-to-redo' };
-      }
-      var inn = score.innings[entry.inningsIndex];
-      if (entry.ball) inn.balls.push(JSON.parse(JSON.stringify(entry.ball)));
-      if (entry.endedManually) inn.endedManually = true;
-      if (entry.droppedInnings) {
-        score.innings.push(JSON.parse(JSON.stringify(entry.droppedInnings)));
-        score.currentInnings = score.innings.length - 1;
-        inningsRestored = true;
-      } else {
-        score.currentInnings = entry.inningsIndex;
-      }
-    }
-    stack.pop();
-    saveRedo(matchId, stack);
-    score.status = 'live';
-    saveScore(score, user ? user.id : undefined);
+    var res = scoreOps.applyRedo(score, stack, match.status);
+    if (!res.ok) return res;
+    saveRedo(matchId, res.newRedo);
+    saveScore(res.newScore, user ? user.id : undefined);
     if (match.status !== 'live') { match.status = 'live'; match.result = null; saveMatch(match); }
-    return { ok: true, ballsRemaining: ballCount(score), redoRemaining: stack.length,
-      inningsRestored: inningsRestored, matchRestarted: matchRestarted,
-      currentInnings: score.currentInnings,
-      redoneSwap: entry.kind === 'ball' && isSwapEv(entry.ball) };
+    return { ok: true, ballsRemaining: res.ballsRemaining, redoRemaining: res.redoRemaining,
+      inningsRestored: res.inningsRestored, matchRestarted: res.matchRestarted,
+      currentInnings: res.currentInnings, redoneSwap: res.redoneSwap };
   }
 
   /* ---------------- Standalone matches ----------------
@@ -381,7 +450,9 @@
   }
   // data: {teamAName, teamBName, venue, date, overs, playersPerTeam, ballType}
   // Blank overs/playersPerTeam = no match override (global defaults apply).
-  function createStandaloneMatch(user, data) {
+  // buildStandaloneMatch is the pure record builder (cloud backend PUTs
+  // the result); createStandaloneMatch persists it locally.
+  function buildStandaloneMatch(user, data) {
     data = data || {};
     var teamA = { id: uid('team'), name: String(data.teamAName || '').trim() || 'Team A' };
     var teamB = { id: uid('team'), name: String(data.teamBName || '').trim() || 'Team B' };
@@ -389,15 +460,19 @@
     if (data.overs != null && data.overs !== '') settings.oversPerInnings = Number(data.overs);
     if (data.playersPerTeam != null && data.playersPerTeam !== '') settings.playersPerTeam = Number(data.playersPerTeam);
     if (data.ballType) settings.ballType = data.ballType;
-    var m = { id: uid('m'), tournamentId: null, teamAId: teamA.id, teamBId: teamB.id,
+    return { id: uid('m'), tournamentId: null, teamAId: teamA.id, teamBId: teamB.id,
       label: 'Standalone match', venue: String(data.venue || '').trim(), date: data.date || '',
       overs: settings.oversPerInnings == null ? null : settings.oversPerInnings,
       status: 'upcoming', toss: { winnerTeamId: null, decision: null }, playingXI: {},
       battingFirstTeamId: null, scorers: [], settings: settings,
       standalone: { ownerId: user ? user.id : null, teams: [teamA, teamB], players: [] },
       result: null, createdAt: nowISO(), updatedAt: nowISO() };
+  }
+  function createStandaloneMatch(user, data) {
+    var m = buildStandaloneMatch(user, data);
     saveMatch(m);
-    logActivity(user ? user.id : null, 'match.createStandalone', teamA.name + ' vs ' + teamB.name);
+    logActivity(user ? user.id : null, 'match.createStandalone',
+      m.standalone.teams[0].name + ' vs ' + m.standalone.teams[1].name);
     return m;
   }
   // Add one player to a standalone match's pool. cap = max players per
@@ -497,50 +572,22 @@
     if (expectedUpdatedAt && score.updatedAt !== expectedUpdatedAt) {
       return { ok: false, reason: 'conflict', updatedBy: score.updatedBy, updatedAt: score.updatedAt };
     }
-
-    // Capture redo context BEFORE mutating: the popped ball, any dropped
-    // empty innings, a cleared manual end, and (for the reset-to-zero
-    // case) a full snapshot, since the score record is about to be deleted.
-    var snapshotBefore = JSON.parse(JSON.stringify(score));
-    var droppedInnings = null, poppedBall = null, endedManuallyWas = false;
-
-    var inningsReopened = false;
-    // Current innings has no balls but a previous innings exists (innings 2
-    // was started, then undone to zero): drop the empty innings and reopen
-    // the previous one; this same undo then removes its last ball.
-    if (score.currentInnings > 0 && !(score.innings[score.currentInnings].balls || []).length) {
-      droppedInnings = JSON.parse(JSON.stringify(score.innings[score.currentInnings]));
-      score.innings.pop();
-      score.currentInnings = score.innings.length - 1;
-      inningsReopened = true;
-    }
-    var inn = score.innings[score.currentInnings];
-    var changed = inningsReopened;
-    if (inn.balls && inn.balls.length) { poppedBall = inn.balls[inn.balls.length - 1]; inn.balls.pop(); changed = true; }
-    if (inn.endedManually) { endedManuallyWas = true; delete inn.endedManually; inningsReopened = true; changed = true; }
-    if (!changed) return { ok: false, reason: 'nothing-to-undo' };
-
-    var remaining = ballCount(score);
-    var undoneSwap = isSwapEv(poppedBall);
-    if (eventCount(score) === 0) {
+    var res = scoreOps.applyUndo(score, loadRedo(matchId), match.status);
+    if (!res.ok) return res;
+    saveRedo(matchId, res.newRedo);
+    if (res.newScore == null) {
       // Back to event zero: pre-start state. Setup (toss, XIs, batting
       // first) lives on the match record and is preserved; the score
       // record is removed so "start innings" begins cleanly. The redo
       // snapshot (separate key) lets Redo restart the match exactly.
-      // (A swap-only log undoes to here too: undoing the swap restores
-      // the opening ends, then the match is back at its start.)
-      pushRedo(matchId, { kind: 'restore', score: snapshotBefore });
       localStorage.removeItem(scoreKey(matchId));
       match.status = 'upcoming'; match.result = null; saveMatch(match);
-      return { ok: true, ballsRemaining: 0, inningsReopened: inningsReopened,
-        matchResetToUpcoming: true, currentInnings: 0, undoneSwap: undoneSwap };
+    } else {
+      saveScore(res.newScore, user ? user.id : undefined);
     }
-    pushRedo(matchId, { kind: 'ball', inningsIndex: score.currentInnings,
-      ball: poppedBall, endedManually: endedManuallyWas, droppedInnings: droppedInnings });
-    score.status = 'live';
-    saveScore(score, user ? user.id : undefined);
-    return { ok: true, ballsRemaining: remaining, inningsReopened: inningsReopened,
-      matchResetToUpcoming: false, currentInnings: score.currentInnings, undoneSwap: undoneSwap };
+    return { ok: true, ballsRemaining: res.ballsRemaining, inningsReopened: res.inningsReopened,
+      matchResetToUpcoming: res.matchResetToUpcoming, currentInnings: res.currentInnings,
+      undoneSwap: res.undoneSwap };
   }
 
   function loadScore(matchId) { return read(scoreKey(matchId), null); }
@@ -742,7 +789,8 @@
     loadRedo: loadRedo, saveRedo: saveRedo, clearRedo: clearRedo, redoCount: redoCount,
     redoLastBall: redoLastBall, appendBall: appendBall, appendSwap: appendSwap,
     isStandalone: isStandalone, resolveMatchContext: resolveMatchContext,
-    createStandaloneMatch: createStandaloneMatch, addStandalonePlayer: addStandalonePlayer,
+    createStandaloneMatch: createStandaloneMatch, buildStandaloneMatch: buildStandaloneMatch,
+    addStandalonePlayer: addStandalonePlayer, scoreOps: scoreOps,
     parseBulkNames: parseBulkNames, bulkAddPlayers: bulkAddPlayers,
     exportDataset: exportDataset, importDataset: importDataset, validateDataset: validateDataset,
     exportTournament: exportTournament, seedIfNeeded: seedIfNeeded, seedFresh: seedFresh,

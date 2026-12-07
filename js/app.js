@@ -6,16 +6,25 @@
  * Write handlers re-check can() before mutating, so hiding a button is
  * never the only line of defence.
  *
- * Live updates: public scorecards re-render on the `storage` event (other
- * tabs) and poll every 2s as a fallback. Scoring persists each ball
- * immediately via Storage.saveScore().
+ * Data access goes through the Backend facades (js/backend.js):
+ * Storage/Auth below are Backend.storage/Backend.auth. Reads are
+ * synchronous (localStorage in local mode, an in-memory cache in
+ * cloud mode); mutations return promises and handlers await them.
+ *
+ * Live updates: in local mode, public scorecards re-render on the
+ * `storage` event (other tabs) and poll every 2s as a fallback. In
+ * cloud mode the backend polls /api/changes and calls back into
+ * handleRemoteChange(). Scoring persists each ball immediately.
  */
 (function () {
   'use strict';
-  var Storage = window.Storage, Auth = window.Auth, Permissions = window.Permissions,
+  var Backend = window.Backend;
+  var Storage = Backend.storage, Auth = Backend.auth, Permissions = window.Permissions,
       Settings = window.Settings, Scoring = window.Scoring, Points = window.Points,
       Stats = window.Stats, ScrollKeeper = window.ScrollKeeper, Pdf = window.Pdf;
   var can = Permissions.can;
+  var renderToken = 0;          // guards async score loads against stale renders
+  var pendingRemoteRender = false; // a remote update arrived while a modal was open
 
   /* ---------- small helpers ---------- */
   function $(sel, root) { return (root || document).querySelector(sel); }
@@ -35,7 +44,34 @@
   function userName(userId) {
     if (!userId) return '—';
     var u = Auth.findUser(userId);
-    return u ? u.displayName : userId;
+    if (u) return u.displayName;
+    return Backend.userNameHint(userId) || userId;
+  }
+  // Shared failure handling for awaited mutations: a 409 means someone
+  // else saved first (cache already refreshed) — ask for a redo.
+  function saveFailed(res) {
+    if (res && res.conflict) {
+      toast('Updated by someone else — refreshed. Please redo your change.', 'error');
+      render();
+      return true;
+    }
+    if (res && res.ok === false) {
+      toast(res.error || res.reason || 'Not allowed.', 'error');
+      return true;
+    }
+    return false;
+  }
+  function updateModeBadge() {
+    var el = $('#mode-badge');
+    if (el) el.textContent = Backend.modeLabel();
+    var foot = $('#footer-note');
+    if (foot) {
+      foot.textContent = Backend.isCloud()
+        ? 'Cloud mode — data is saved on the server (Vercel + Neon Postgres) and shared by every device. Public visitors can watch live and completed matches without an account.'
+        : Backend.isUnsetup()
+          ? 'Cloud database detected but not set up yet — see the setup instructions above.'
+          : 'Local mode — data is stored in this browser only (localStorage). Use Export/Import to back up or move devices. Public visitors can watch live and completed matches without an account.';
+    }
   }
   function teamName(t, teamId) {
     if (!teamId) return 'TBD';
@@ -100,7 +136,10 @@
     $('#modal-root').innerHTML = '<div class="modal-backdrop" id="modal-backdrop"><div class="modal" role="dialog" aria-modal="true">' + html + '</div></div>';
     $('#modal-backdrop').addEventListener('click', function (e) { if (e.target.id === 'modal-backdrop') closeModal(); });
   }
-  function closeModal() { $('#modal-root').innerHTML = ''; }
+  function closeModal() {
+    $('#modal-root').innerHTML = '';
+    if (pendingRemoteRender) { pendingRemoteRender = false; render(); }
+  }
   function confirmModal(title, message, okLabel, onOk) {
     openModal('<h3>' + esc(title) + '</h3><p>' + esc(message) + '</p>' +
       '<div class="row" style="justify-content:flex-end;margin-top:1rem">' +
@@ -128,13 +167,13 @@
   /* ---------- destructive-action flows (shared by every delete/reset button) ---------- */
   function deleteTournamentFlow(t) {
     var ms = matchesOf(t.id);
-    var scoreCount = ms.filter(function (m) { return !!Storage.loadScore(m.id); }).length;
+    var scoreCount = ms.filter(function (m) { return Storage.hasScore(m.id); }).length;
     typedConfirmModal('Delete tournament?',
       'This permanently deletes "' + t.name + '", its ' + ms.length + ' match(es), and ' +
       scoreCount + ' score record(s). This cannot be undone.',
-      t.name, 'Delete tournament', function () {
+      t.name, 'Delete tournament', async function () {
         if (!can('tournament.delete', { tournament: t })) return toast('Not allowed.', 'error');
-        var res = Storage.deleteTournamentAs(t.id, user());
+        var res = await Storage.deleteTournamentAs(t.id, user());
         if (!res.ok) return toast('Not allowed.', 'error');
         Storage.logActivity(user().id, 'tournament.delete', t.name + ' (' + ms.length + ' matches)');
         toast('Tournament deleted.'); navigate('#/tournaments'); render();
@@ -146,9 +185,10 @@
       : 'Delete "' + matchTitle(t, m) + '"? Its score data will be removed' +
         (Storage.isStandalone(m) ? '.' : ' and the points table updated.') + ' This cannot be undone.';
     confirmModal('Delete match?', warning,
-      'Delete match', function () {
+      'Delete match', async function () {
         if (!can('match.delete', { match: m, tournament: t })) return toast('Not allowed.', 'error');
-        Storage.deleteMatch(m.id);
+        var res = await Storage.deleteMatch(m.id);
+        if (saveFailed(res)) return;
         Storage.logActivity(user().id, 'match.delete', matchTitle(t, m));
         toast('Match deleted.'); if (after) after(); else render();
       });
@@ -156,9 +196,9 @@
   function resetScoreFlow(t, m, after) {
     confirmModal('Reset score?',
       'Clear all scoring for "' + matchTitle(t, m) + '"? The match returns to upcoming — toss and playing XIs are kept, any result is removed. This cannot be undone.',
-      'Reset score', function () {
+      'Reset score', async function () {
         if (!can('score.reset', { match: m, tournament: t })) return toast('Not allowed.', 'error');
-        var res = Storage.resetScoreAs(m.id, user());
+        var res = await Storage.resetScoreAs(m.id, user());
         if (!res.ok) return toast('Not allowed.', 'error');
         Storage.logActivity(user().id, 'score.reset', matchTitle(t, m));
         toast('Score reset — match is upcoming again.'); if (after) after(); else render();
@@ -215,9 +255,10 @@
       generatedAt: new Date()
     });
   }
-  function downloadScorecardPdf(t, m) {
+  async function downloadScorecardPdf(t, m) {
     try {
       if (!Pdf) throw new Error('PDF module unavailable');
+      await Storage.ensureScore(m.id); // cloud: completed scorecards load on demand
       var model = buildScorecardPdfModel(t, Storage.getMatch(m.id) || m);
       var bytes = Pdf.buildScorecardPdf(model);
       var blob = new Blob([bytes], { type: 'application/pdf' });
@@ -254,7 +295,10 @@
         legalBalls: s.legalBalls, allOut: s.allOut, oversQuota: s.oversQuota };
     });
   }
-  function finalizeMatch(t, m, score) {
+  // Pure result computation (no persistence): Storage.finishMatch
+  // persists score+match, recomputing via this callback against fresh
+  // state if another scorer saved first in cloud mode.
+  function computeFinalResult(t, m, score) {
     var sums = inningsSummaries(t, m, score);
     var result;
     if (sums.length >= 2) {
@@ -270,14 +314,14 @@
       result = { type: 'nr', winnerTeamId: null, text: 'No result' };
     }
     result.innings = sums;
+    m.result = result; // attachMoM needs the winner for the team bonus
+    attachMoM(t, m, score, result);
+    return result;
+  }
+  function computeNoResult(t, m, score) {
+    var result = { type: 'nr', winnerTeamId: null, text: 'No result', innings: inningsSummaries(t, m, score) };
     m.result = result;
     attachMoM(t, m, score, result);
-    m.status = 'completed';
-    Storage.clearRedo(m.id);
-    Storage.saveMatch(m);
-    score.status = 'completed';
-    Storage.saveScore(score, user() && user().id);
-    Storage.logActivity(user() && user().id, 'match.complete', matchTitle(t, m) + ' — ' + result.text);
     return result;
   }
 
@@ -337,7 +381,7 @@
 
   function wireMoMCard(t, m) {
     var setBtn = $('#btn-mom-set');
-    if (setBtn) setBtn.onclick = function () {
+    if (setBtn) setBtn.onclick = async function () {
       if (!can('match.award', { match: m, tournament: t })) return toast('Not allowed.', 'error');
       var pid = $('#mom-override').value;
       var m2 = Storage.getMatch(m.id);
@@ -347,12 +391,13 @@
       m2.result.mom = { playerId: pid, points: e ? e.total : 0,
         breakdown: e ? e.breakdown : { batting: 0, bowling: 0, fielding: 0, bonus: 0, total: 0, detail: [] },
         auto: false };
-      Storage.saveMatch(m2);
+      var res = await Storage.saveMatch(m2);
+      if (saveFailed(res)) return;
       Storage.logActivity(user().id, 'match.momOverride', matchTitle(t, m2) + ' · MoM -> ' + playerName(t, pid));
       toast('Man of the Match updated.'); render();
     };
     var autoBtn = $('#btn-mom-auto');
-    if (autoBtn) autoBtn.onclick = function () {
+    if (autoBtn) autoBtn.onclick = async function () {
       if (!can('match.award', { match: m, tournament: t })) return toast('Not allowed.', 'error');
       var m2 = Storage.getMatch(m.id);
       var score = Storage.loadScore(m.id);
@@ -360,7 +405,8 @@
       if (!impact || !impact.mom) return toast('No computed MoM available.', 'error');
       m2.result.mom = { playerId: impact.mom.playerId, points: impact.mom.points,
         breakdown: impact.mom.breakdown, auto: true };
-      Storage.saveMatch(m2);
+      var res = await Storage.saveMatch(m2);
+      if (saveFailed(res)) return;
       Storage.logActivity(user().id, 'match.momOverride', matchTitle(t, m2) + ' · MoM restored to auto pick');
       toast('Auto MoM restored.'); render();
     };
@@ -403,7 +449,7 @@
     }
     $('#main-nav').innerHTML = html;
     var lo = $('#nav-logout');
-    if (lo) lo.onclick = function () { Auth.logout(); toast('Logged out.'); render(); };
+    if (lo) lo.onclick = async function () { await Auth.logout(); toast('Logged out.'); navigate('#/'); render(); };
   }
 
   // Scroll preservation: re-rendering the SAME view (ball entry, undo,
@@ -412,14 +458,39 @@
   var scrollKeeper = ScrollKeeper.create(window);
   var lastRouteKey = null;
 
+  function viewCloudUnsetup(app) {
+    app.innerHTML = '<h1>Cloud setup needed</h1><div class="card">' +
+      '<p>The cloud database is connected but has not been initialized yet. One-time setup:</p>' +
+      '<ol><li>In Vercel, make sure the <strong>Neon Serverless Postgres</strong> storage is connected (Project → Storage → Marketplace) and env vars <code>JWT_SECRET</code> and <code>SETUP_TOKEN</code> are set, then redeploy.</li>' +
+      '<li>Visit <code>/api/setup?token=YOUR_SETUP_TOKEN</code> once in your browser — it creates the tables and the admin account.</li>' +
+      '<li>Come back here and log in as <strong>admin / admin123</strong>, then change the password.</li></ol>' +
+      '<div class="row"><button class="btn btn-primary" id="btn-retry-setup">Retry</button></div>' +
+      '<p class="small muted">Full instructions are in the README ("Deploy on Vercel").</p></div>';
+    $('#btn-retry-setup').onclick = async function () {
+      await Backend.retryInit();
+      render();
+    };
+  }
+
   function render() {
     if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
-    Storage.seedIfNeeded();
+    renderToken++;
     renderNav();
+    updateModeBadge();
     var route = parseHash();
     currentRoute = route;
     var seg = route.segments;
     var app = $('#app');
+    if (Backend.isUnsetup()) { viewCloudUnsetup(app); return; }
+    // Cloud: completed scorecards load on demand. Match/scoring/setup
+    // routes need their score present before rendering.
+    if (Backend.isCloud() && seg[0] === 'match' && seg[1] && seg[1] !== 'new' && seg[1] !== 'new-standalone' &&
+        seg[2] !== 'edit' && !Storage.scoreLoaded(seg[1])) {
+      app.innerHTML = '<div class="empty">Loading scorecard…</div>';
+      var tok = renderToken;
+      Storage.ensureScore(seg[1]).then(function () { if (tok === renderToken) render(); });
+      return;
+    }
     var key = ScrollKeeper.routeKey(seg, route.query.tab || '');
     var preserve = ScrollKeeper.shouldPreserve(lastRouteKey, key);
     var savedY = preserve ? scrollKeeper.capture() : 0;
@@ -549,6 +620,7 @@
     html += recent.length ? '<div class="grid grid-2">' + recent.map(function (m) { return matchCard(cardT(m), m); }).join('') + '</div>'
       : '<div class="empty">No completed matches yet.</div>';
     app.innerHTML = html;
+    if (Backend.isCloud()) return; // cloud polling re-renders on remote changes
     // Live home refresh: re-render if any live score changes
     var snapshot = JSON.stringify(live.map(function (m) { var s = Storage.loadScore(m.id); return s ? s.updatedAt : ''; }));
     pollTimer = setInterval(function () {
@@ -619,16 +691,21 @@
     oh += '<div class="card"><h2>Points table</h2>' + pointsTableHTML(t) + '</div>';
     body.innerHTML = oh;
     var bs = $('#btn-status');
-    if (bs) bs.onclick = function () {
+    if (bs) bs.onclick = async function () {
       if (!can('tournament.edit', { tournament: t })) return toast('Not allowed.', 'error');
-      t.status = $('#status-select').value; Storage.saveTournament(t);
+      t.status = $('#status-select').value;
+      var res = await Storage.saveTournament(t);
+      if (saveFailed(res)) return;
       Storage.logActivity(user().id, 'tournament.status', t.name + ' -> ' + t.status);
       toast('Status updated.'); render();
     };
     var be = $('#btn-export-t');
-    if (be) be.onclick = function () {
+    if (be) be.onclick = async function () {
       if (!can('tournament.export', { tournament: t })) return toast('Not allowed.', 'error');
-      downloadJSON('tournament-' + t.id + '.json', Storage.exportTournament(t.id)); toast('Tournament exported.');
+      try {
+        downloadJSON('tournament-' + t.id + '.json', await Storage.exportTournament(t.id));
+        toast('Tournament exported.');
+      } catch (e) { toast(e.message || 'Export failed.', 'error'); }
     };
     var bc = $('#btn-clone');
     if (bc) bc.onclick = function () { cloneTournamentModal(t); };
@@ -643,7 +720,7 @@
       '<div class="row" style="justify-content:flex-end;margin-top:1rem"><button class="btn" id="clone-cancel">Cancel</button>' +
       '<button class="btn btn-primary" id="clone-ok">Clone</button></div>');
     $('#clone-cancel').onclick = closeModal;
-    $('#clone-ok').onclick = function () {
+    $('#clone-ok').onclick = async function () {
       if (!can('tournament.edit', { tournament: t }) || !can('tournament.create')) return toast('Not allowed.', 'error');
       var copyTeams = $('#clone-teams').checked;
       var nt = { id: Storage.uid('t'), name: $('#clone-name').value.trim() || (t.name + ' (copy)'),
@@ -655,7 +732,8 @@
         nt.teams = (t.teams || []).map(function (team) { var nid = Storage.uid('team'); idMap[team.id] = nid; return { id: nid, name: team.name }; });
         nt.players = (t.players || []).map(function (p) { return { id: Storage.uid('p'), name: p.name, teamId: idMap[p.teamId], role: p.role }; });
       }
-      Storage.saveTournament(nt);
+      var res = await Storage.saveTournament(nt);
+      if (saveFailed(res)) return;
       Storage.logActivity(user().id, 'tournament.clone', 'Cloned ' + t.name + ' -> ' + nt.name);
       closeModal(); toast('Tournament cloned.'); navigate('#/tournament/' + nt.id);
     };
@@ -663,6 +741,15 @@
 
   function tabStats(body, t) {
     var matches = matchesOf(t.id);
+    // Cloud: completed scorecards load on demand — fetch them first.
+    var missing = matches.filter(function (m) { return m.status === 'completed' && !Storage.scoreLoaded(m.id); });
+    if (missing.length) {
+      body.innerHTML = '<div class="empty">Loading stats…</div>';
+      var tok = renderToken;
+      Storage.ensureScores(missing.map(function (m) { return m.id; }))
+        .then(function () { if (tok === renderToken) render(); });
+      return;
+    }
     var scores = {};
     matches.forEach(function (m) { var s = Storage.loadScore(m.id); if (s) scores[m.id] = s; });
     var stats = Stats.computeTournamentStats(t, matches, scores, { globalSettings: Storage.loadSettings() });
@@ -750,7 +837,7 @@
           (can('match.setup', { match: m, tournament: t }) && m.status === 'upcoming' ? '<a class="btn btn-sm" href="#/match/' + m.id + '/setup">Setup</a>' : '') +
           (can('match.score', { match: m, tournament: t }) && m.status !== 'completed' ? '<a class="btn btn-sm btn-primary" href="#/match/' + m.id + '/score">Score</a>' : '') +
           (can('match.edit', { match: m, tournament: t }) ? '<a class="btn btn-sm" href="#/match/' + m.id + '/edit">Edit</a>' : '') +
-          (can('score.reset', { match: m, tournament: t }) && Storage.loadScore(m.id) ? '<button class="btn btn-sm" data-reset-score="' + m.id + '">Reset score</button>' : '') +
+          (can('score.reset', { match: m, tournament: t }) && Storage.hasScore(m.id) ? '<button class="btn btn-sm" data-reset-score="' + m.id + '">Reset score</button>' : '') +
           (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-sm btn-danger" data-del-match="' + m.id + '">Delete match</button>' : '') +
           '</div></td></tr>';
       });
@@ -770,34 +857,40 @@
       };
     });
     var rr = $('#gen-rr');
-    if (rr) rr.onclick = function () {
+    if (rr) rr.onclick = async function () {
       if ((t.teams || []).length < 2) return toast('Add at least 2 teams first.', 'error');
       var existing = {};
       matchesOf(t.id).forEach(function (m) { if (m.teamAId && m.teamBId) existing[[m.teamAId, m.teamBId].sort().join('|')] = 1; });
-      var added = 0;
+      var toAdd = [];
       Storage.roundRobinPairs(t.teams.map(function (x) { return x.id; })).forEach(function (pairs, ri) {
         pairs.forEach(function (pair) {
           var key = pair.slice().sort().join('|');
           if (existing[key]) return;
-          existing[key] = 1; added++;
-          Storage.saveMatch({ id: Storage.uid('m'), tournamentId: t.id, teamAId: pair[0], teamBId: pair[1],
+          existing[key] = 1;
+          toAdd.push({ id: Storage.uid('m'), tournamentId: t.id, teamAId: pair[0], teamBId: pair[1],
             label: 'Round ' + (ri + 1), venue: '', date: t.startDate || '', overs: null, status: 'upcoming',
             toss: { winnerTeamId: null, decision: null }, playingXI: {}, battingFirstTeamId: null,
             scorers: [], settings: {}, result: null, createdAt: Storage.nowISO(), updatedAt: Storage.nowISO() });
         });
       });
-      Storage.logActivity(user().id, 'fixtures.roundRobin', t.name + ': added ' + added + ' matches');
-      toast(added ? ('Added ' + added + ' round-robin matches.') : 'All pairings already exist.');
+      for (var i = 0; i < toAdd.length; i++) {
+        var res = await Storage.saveMatch(toAdd[i]);
+        if (saveFailed(res)) return;
+      }
+      Storage.logActivity(user().id, 'fixtures.roundRobin', t.name + ': added ' + toAdd.length + ' matches');
+      toast(toAdd.length ? ('Added ' + toAdd.length + ' round-robin matches.') : 'All pairings already exist.');
       render();
     };
     var ko = $('#gen-ko');
-    if (ko) ko.onclick = function () {
-      [['Semi-final 1 (1st vs 4th)'], ['Semi-final 2 (2nd vs 3rd)'], ['Final (Winner SF1 vs Winner SF2)']].forEach(function (x) {
-        Storage.saveMatch({ id: Storage.uid('m'), tournamentId: t.id, teamAId: null, teamBId: null,
-          label: x[0], venue: '', date: t.endDate || '', overs: null, status: 'upcoming',
+    if (ko) ko.onclick = async function () {
+      var labels = ['Semi-final 1 (1st vs 4th)', 'Semi-final 2 (2nd vs 3rd)', 'Final (Winner SF1 vs Winner SF2)'];
+      for (var i = 0; i < labels.length; i++) {
+        var res = await Storage.saveMatch({ id: Storage.uid('m'), tournamentId: t.id, teamAId: null, teamBId: null,
+          label: labels[i], venue: '', date: t.endDate || '', overs: null, status: 'upcoming',
           toss: { winnerTeamId: null, decision: null }, playingXI: {}, battingFirstTeamId: null,
           scorers: [], settings: {}, result: null, createdAt: Storage.nowISO(), updatedAt: Storage.nowISO() });
-      });
+        if (saveFailed(res)) return;
+      }
       Storage.logActivity(user().id, 'fixtures.knockout', t.name + ': added SF + Final TBD matches');
       toast('Knockout bracket added. Edit each match to fill in teams.'); render();
     };
@@ -850,16 +943,18 @@
     });
     body.innerHTML = html;
     var tf = $('#team-form');
-    if (tf) tf.onsubmit = function (e) {
+    if (tf) tf.onsubmit = async function (e) {
       e.preventDefault();
       if (!canManage) return toast('Not allowed.', 'error');
       var name = $('#team-name').value.trim(); if (!name) return;
       t.teams.push({ id: Storage.uid('team'), name: name });
-      Storage.saveTournament(t); Storage.logActivity(user().id, 'team.add', t.name + ': ' + name);
+      var res = await Storage.saveTournament(t);
+      if (saveFailed(res)) return;
+      Storage.logActivity(user().id, 'team.add', t.name + ': ' + name);
       toast('Team added.'); render();
     };
     var bulkForm = $('#bulk-form');
-    if (bulkForm) bulkForm.onsubmit = function (e) {
+    if (bulkForm) bulkForm.onsubmit = async function (e) {
       e.preventDefault();
       if (!canManage) return toast('Not allowed.', 'error');
       var teamId = $('#bulk-team').value;
@@ -868,7 +963,8 @@
         return toast('No names found — paste names separated by commas or new lines.', 'error');
       }
       if (report.added.length) {
-        Storage.saveTournament(t);
+        var res = await Storage.saveTournament(t);
+        if (saveFailed(res)) return;
         Storage.logActivity(user().id, 'player.bulkAdd', t.name + ': added ' + report.added.length +
           ' player(s) to ' + teamName(t, teamId));
       }
@@ -879,7 +975,7 @@
       render();
     };
     $all('.player-form', body).forEach(function (form) {
-      form.onsubmit = function (e) {
+      form.onsubmit = async function (e) {
         e.preventDefault();
         if (!canManage) return toast('Not allowed.', 'error');
         var teamId = form.getAttribute('data-team');
@@ -887,18 +983,22 @@
         if (count >= settings.squadSize) return toast('Squad is full (' + settings.squadSize + '). Increase squad size in Settings to add more.', 'error');
         var name = form.pname.value.trim(); if (!name) return;
         t.players.push({ id: Storage.uid('p'), name: name, teamId: teamId, role: form.prole.value });
-        Storage.saveTournament(t); Storage.logActivity(user().id, 'player.add', t.name + ': ' + name);
+        var res = await Storage.saveTournament(t);
+        if (saveFailed(res)) return;
+        Storage.logActivity(user().id, 'player.add', t.name + ': ' + name);
         toast('Player added.'); render();
       };
     });
     $all('[data-del-team]', body).forEach(function (btn) {
       btn.onclick = function () {
         var team = t.teams.filter(function (x) { return x.id === btn.getAttribute('data-del-team'); })[0];
-        confirmModal('Delete team?', 'Delete "' + team.name + '" and its players?', 'Delete', function () {
+        confirmModal('Delete team?', 'Delete "' + team.name + '" and its players?', 'Delete', async function () {
           if (!canManage) return toast('Not allowed.', 'error');
           t.teams = t.teams.filter(function (x) { return x.id !== team.id; });
           t.players = t.players.filter(function (p) { return p.teamId !== team.id; });
-          Storage.saveTournament(t); toast('Team deleted.'); render();
+          var res = await Storage.saveTournament(t);
+          if (saveFailed(res)) return;
+          toast('Team deleted.'); render();
         });
       };
     });
@@ -908,9 +1008,11 @@
         openModal('<h3>Rename team</h3><label for="rn-name">Team name</label><input type="text" id="rn-name" value="' + esc(team.name) + '">' +
           '<div class="row" style="justify-content:flex-end;margin-top:1rem"><button class="btn" id="rn-cancel">Cancel</button><button class="btn btn-primary" id="rn-ok">Save</button></div>');
         $('#rn-cancel').onclick = closeModal;
-        $('#rn-ok').onclick = function () {
+        $('#rn-ok').onclick = async function () {
           team.name = $('#rn-name').value.trim() || team.name;
-          Storage.saveTournament(t); closeModal(); toast('Team renamed.'); render();
+          var res = await Storage.saveTournament(t);
+          if (saveFailed(res)) return;
+          closeModal(); toast('Team renamed.'); render();
         };
       };
     });
@@ -926,24 +1028,28 @@
           }).join('') + '</select>' +
           '<div class="row" style="justify-content:flex-end;margin-top:1rem"><button class="btn" id="ep-cancel">Cancel</button><button class="btn btn-primary" id="ep-ok">Save</button></div>');
         $('#ep-cancel').onclick = closeModal;
-        $('#ep-ok').onclick = function () {
+        $('#ep-ok').onclick = async function () {
           var newTeam = $('#ep-team').value;
           if (newTeam !== p.teamId) {
             var count = t.players.filter(function (x) { return x.teamId === newTeam; }).length;
             if (count >= settings.squadSize) return toast('Target squad is full.', 'error');
           }
           p.name = $('#ep-name').value.trim() || p.name; p.role = $('#ep-role').value; p.teamId = newTeam;
-          Storage.saveTournament(t); closeModal(); toast('Player updated.'); render();
+          var res = await Storage.saveTournament(t);
+          if (saveFailed(res)) return;
+          closeModal(); toast('Player updated.'); render();
         };
       };
     });
     $all('[data-del-player]', body).forEach(function (btn) {
       btn.onclick = function () {
         var p = t.players.filter(function (x) { return x.id === btn.getAttribute('data-del-player'); })[0];
-        confirmModal('Remove player?', 'Remove "' + p.name + '" from the squad?', 'Remove', function () {
+        confirmModal('Remove player?', 'Remove "' + p.name + '" from the squad?', 'Remove', async function () {
           if (!canManage) return toast('Not allowed.', 'error');
           t.players = t.players.filter(function (x) { return x.id !== p.id; });
-          Storage.saveTournament(t); toast('Player removed.'); render();
+          var res = await Storage.saveTournament(t);
+          if (saveFailed(res)) return;
+          toast('Player removed.'); render();
         });
       };
     });
@@ -995,7 +1101,7 @@
   function wireSettingsEditor(root, scope, t, m, canEdit) {
     if (!canEdit) return;
     $all('[data-set-key]', root).forEach(function (btn) {
-      btn.onclick = function () {
+      btn.onclick = async function () {
         var key = btn.getAttribute('data-set-key');
         var def = Settings.SETTING_DEFS.filter(function (d) { return d.key === key; })[0];
         var value;
@@ -1008,29 +1114,35 @@
           if (!parsed.ok) return toast(parsed.error, 'error');
           value = parsed.value;
         }
+        var res;
         if (scope === 'global') {
           if (!can('settings.global')) return toast('Admin only.', 'error');
-          var g = Storage.loadSettings(); g[key] = value; Storage.saveSettings(g);
+          var g = Storage.loadSettings(); g[key] = value; res = await Storage.saveSettings(g);
+          if (saveFailed(res)) return;
           Storage.logActivity(user().id, 'settings.global', key + ' = ' + JSON.stringify(value));
         } else if (scope === 'tournament') {
           if (!can('tournament.settings', { tournament: t })) return toast('Not allowed.', 'error');
-          t.settings = t.settings || {}; t.settings[key] = value; Storage.saveTournament(t);
+          t.settings = t.settings || {}; t.settings[key] = value; res = await Storage.saveTournament(t);
+          if (saveFailed(res)) return;
           Storage.logActivity(user().id, 'settings.tournament', t.name + ': ' + key + ' = ' + JSON.stringify(value));
         } else {
           if (!can('match.edit', { match: m, tournament: t })) return toast('Not allowed.', 'error');
-          m.settings = m.settings || {}; m.settings[key] = value; Storage.saveMatch(m);
+          m.settings = m.settings || {}; m.settings[key] = value; res = await Storage.saveMatch(m);
+          if (saveFailed(res)) return;
           Storage.logActivity(user().id, 'settings.match', matchTitle(t, m) + ': ' + key + ' = ' + JSON.stringify(value));
         }
         toast('Setting saved.'); render();
       };
     });
     $all('[data-reset-key]', root).forEach(function (btn) {
-      btn.onclick = function () {
+      btn.onclick = async function () {
         var key = btn.getAttribute('data-reset-key');
+        var res;
         if (scope === 'global') {
-          var g = Storage.loadSettings(); g[key] = JSON.parse(JSON.stringify(Settings.DEFAULT_SETTINGS[key])); Storage.saveSettings(g);
-        } else if (scope === 'tournament') { delete (t.settings || {})[key]; Storage.saveTournament(t); }
-        else { delete (m.settings || {})[key]; Storage.saveMatch(m); }
+          var g = Storage.loadSettings(); g[key] = JSON.parse(JSON.stringify(Settings.DEFAULT_SETTINGS[key])); res = await Storage.saveSettings(g);
+        } else if (scope === 'tournament') { delete (t.settings || {})[key]; res = await Storage.saveTournament(t); }
+        else { delete (m.settings || {})[key]; res = await Storage.saveMatch(m); }
+        if (saveFailed(res)) return;
         toast('Reset.'); render();
       };
     });
@@ -1044,7 +1156,7 @@
       settingsEditorHTML('tournament', t, null) + '</div>';
     if (can('tournament.delete', { tournament: t })) {
       var ms = matchesOf(t.id);
-      var scoreCount = ms.filter(function (m) { return !!Storage.loadScore(m.id); }).length;
+      var scoreCount = ms.filter(function (m) { return Storage.hasScore(m.id); }).length;
       html += '<div class="card card-danger"><h2>Danger zone</h2>' +
         '<p class="small muted">Deleting this tournament permanently removes it, its ' + ms.length +
         ' match(es), and ' + scoreCount + ' score record(s). This cannot be undone. ' +
@@ -1124,15 +1236,15 @@
     var roleSel = $('#assign-role');
     if (roleSel) { roleSel.onchange = updateHint; updateHint(); }
     var form = $('#assign-form');
-    if (form) form.onsubmit = function (e) {
+    if (form) form.onsubmit = async function (e) {
       e.preventDefault();
-      var res = Storage.setTournamentAssignment(t.id, me, $('#assign-user').value, $('#assign-role').value);
+      var res = await Storage.setTournamentAssignment(t.id, me, $('#assign-user').value, $('#assign-role').value);
       if (!res.ok) return toast(reasonText(res.reason), 'error');
       toast('Assigned.'); render();
     };
     $all('[data-role-for]', body).forEach(function (sel) {
-      sel.onchange = function () {
-        var res = Storage.setTournamentAssignment(t.id, me, sel.getAttribute('data-role-for'), sel.value);
+      sel.onchange = async function () {
+        var res = await Storage.setTournamentAssignment(t.id, me, sel.getAttribute('data-role-for'), sel.value);
         if (!res.ok) { toast(reasonText(res.reason), 'error'); render(); return; }
         toast('Role updated.'); render();
       };
@@ -1141,8 +1253,8 @@
       btn.onclick = function () {
         var targetId = btn.getAttribute('data-unassign');
         var isSelf = me && me.id === targetId;
-        var doRemove = function () {
-          var res = Storage.removeTournamentAssignment(t.id, me, targetId);
+        var doRemove = async function () {
+          var res = await Storage.removeTournamentAssignment(t.id, me, targetId);
           if (!res.ok) return toast(reasonText(res.reason), 'error');
           toast(isSelf ? 'You left the tournament.' : 'Assignment removed.');
           if (isSelf && !can('tournament.view', { tournament: Storage.getTournament(t.id) })) navigate('#/tournaments');
@@ -1189,7 +1301,7 @@
       var preset = Settings.FORMAT_PRESETS[this.value];
       if (preset && preset.oversPerInnings !== undefined) $('#f-overs').value = preset.oversPerInnings == null ? '' : preset.oversPerInnings;
     };
-    $('#t-form').onsubmit = function (e) {
+    $('#t-form').onsubmit = async function (e) {
       e.preventDefault();
       var name = $('#f-name').value.trim(); if (!name) return toast('Name is required.', 'error');
       var oversRaw = $('#f-overs').value;
@@ -1203,7 +1315,8 @@
       if (t) {
         t.name = name; t.format = $('#f-format').value; t.visibility = $('#f-vis').value;
         t.startDate = $('#f-start').value; t.endDate = $('#f-end').value; t.settings = settings;
-        Storage.saveTournament(t);
+        var res = await Storage.saveTournament(t);
+        if (saveFailed(res)) return;
         Storage.logActivity(user().id, 'tournament.edit', name);
         toast('Tournament saved.'); navigate('#/tournament/' + t.id);
       } else {
@@ -1212,7 +1325,8 @@
           startDate: $('#f-start').value, endDate: $('#f-end').value, createdAt: Storage.nowISO(), updatedAt: Storage.nowISO() };
         $('#f-teams').value.split('\n').map(function (x) { return x.trim(); }).filter(Boolean)
           .forEach(function (tn) { nt.teams.push({ id: Storage.uid('team'), name: tn }); });
-        Storage.saveTournament(nt);
+        var res2 = await Storage.saveTournament(nt);
+        if (saveFailed(res2)) return;
         Storage.logActivity(user().id, 'tournament.create', name);
         toast('Tournament created. Add players, then generate fixtures.'); navigate('#/tournament/' + nt.id + '?tab=teams');
       }
@@ -1247,17 +1361,19 @@
       '<div class="row" style="margin-top:1rem"><button class="btn btn-primary" type="submit">Create standalone match</button>' +
       '<a class="btn" href="#/">Cancel</a></div>' +
       '<p class="small muted">Next: add players for both teams, then toss and playing XIs in setup.</p></form></div>';
-    $('#sa-form').onsubmit = function (e) {
+    $('#sa-form').onsubmit = async function (e) {
       e.preventDefault();
       if (!can('match.createStandalone')) return toast('Not allowed.', 'error');
       var a = $('#sa-a').value.trim(), b = $('#sa-b').value.trim();
       if (!a || !b) return toast('Both team names are required.', 'error');
       if (a.toLowerCase() === b.toLowerCase()) return toast('Team names must differ.', 'error');
-      var m = Storage.createStandaloneMatch(user(), {
+      var res = await Storage.createStandaloneMatch(user(), {
         teamAName: a, teamBName: b, venue: $('#sa-venue').value,
         date: $('#sa-date').value, overs: $('#sa-overs').value,
         playersPerTeam: $('#sa-ppt').value, ballType: $('#sa-ball').value
       });
+      if (saveFailed(res)) return;
+      var m = res.match;
       toast('Standalone match created. Add players, then set up the match.');
       navigate('#/match/' + m.id + '/setup');
     };
@@ -1280,7 +1396,7 @@
       '<div class="card"><h3>Match settings (overrides)</h3><p class="small muted">Match-level overrides: overs, players per team, ball type. Everything else inherits the global defaults.</p><div id="sae-settings"></div></div>';
     $('#sae-settings').innerHTML = settingsEditorHTML('match', t, m);
     wireSettingsEditor($('#sae-settings'), 'match', t, m, can('match.edit', { match: m, tournament: t }));
-    $('#sa-edit-form').onsubmit = function (e) {
+    $('#sa-edit-form').onsubmit = async function (e) {
       e.preventDefault();
       if (!can('match.edit', { match: m, tournament: t })) return toast('Not allowed.', 'error');
       var a = $('#sae-a').value.trim(), b = $('#sae-b').value.trim();
@@ -1292,7 +1408,9 @@
       m.settings = m.settings || {};
       if (oversRaw === '') delete m.settings.oversPerInnings; else m.settings.oversPerInnings = Number(oversRaw);
       m.overs = oversRaw === '' ? null : Number(oversRaw);
-      Storage.saveMatch(m); Storage.logActivity(user().id, 'match.edit', matchTitle(t, m) + ' (standalone)');
+      var res = await Storage.saveMatch(m);
+      if (saveFailed(res)) return;
+      Storage.logActivity(user().id, 'match.edit', matchTitle(t, m) + ' (standalone)');
       toast('Match saved.'); navigate('#/match/' + m.id);
     };
     var del = $('#sae-delete');
@@ -1346,7 +1464,7 @@
       $('#mf-settings').innerHTML = settingsEditorHTML('match', t0, m);
       wireSettingsEditor($('#mf-settings'), 'match', t0, m, can('match.edit', { match: m, tournament: t0 }));
     }
-    $('#m-form').onsubmit = function (e) {
+    $('#m-form').onsubmit = async function (e) {
       e.preventDefault();
       var t = Storage.getTournament($('#mf-tournament').value);
       var a = $('#mf-a').value || null, b = $('#mf-b').value || null;
@@ -1359,7 +1477,9 @@
         m.settings = m.settings || {};
         if (oversRaw === '') delete m.settings.oversPerInnings; else m.settings.oversPerInnings = Number(oversRaw);
         m.overs = oversRaw === '' ? null : Number(oversRaw);
-        Storage.saveMatch(m); Storage.logActivity(user().id, 'match.edit', matchTitle(t, m));
+        var res = await Storage.saveMatch(m);
+        if (saveFailed(res)) return;
+        Storage.logActivity(user().id, 'match.edit', matchTitle(t, m));
         toast('Match saved.'); navigate('#/match/' + m.id);
       } else {
         if (!can('match.create', { tournament: t })) return toast('Not allowed.', 'error');
@@ -1369,7 +1489,9 @@
           toss: { winnerTeamId: null, decision: null }, playingXI: {}, battingFirstTeamId: null,
           scorers: [], settings: oversRaw === '' ? {} : { oversPerInnings: Number(oversRaw) },
           result: null, createdAt: Storage.nowISO(), updatedAt: Storage.nowISO() };
-        Storage.saveMatch(nm); Storage.logActivity(user().id, 'match.create', matchTitle(t, nm));
+        var res2 = await Storage.saveMatch(nm);
+        if (saveFailed(res2)) return;
+        Storage.logActivity(user().id, 'match.create', matchTitle(t, nm));
         toast('Match created. Set up toss and playing XIs next.'); navigate('#/match/' + nm.id + '/setup');
       }
     };
@@ -1479,26 +1601,30 @@
     app.innerHTML = html;
 
     var tf = $('#toss-form');
-    if (tf) tf.onsubmit = function (e) {
+    if (tf) tf.onsubmit = async function (e) {
       e.preventDefault();
       if (!editable) return toast('Not allowed.', 'error');
       var winner = $('#toss-winner').value, decision = $('#toss-decision').value;
       m.toss = { winnerTeamId: winner, decision: decision };
       m.battingFirstTeamId = decision === 'bat' ? winner : (winner === m.teamAId ? m.teamBId : m.teamAId);
-      Storage.saveMatch(m); Storage.logActivity(user().id, 'match.toss', matchTitle(t, m));
+      var res = await Storage.saveMatch(m);
+      if (saveFailed(res)) return;
+      Storage.logActivity(user().id, 'match.toss', matchTitle(t, m));
       toast('Toss saved.'); render();
     };
     $all('[data-move]', app).forEach(function (btn) {
-      btn.onclick = function () {
+      btn.onclick = async function () {
         var tid = btn.getAttribute('data-team'), pid = btn.getAttribute('data-player'), dir = Number(btn.getAttribute('data-move'));
         var xi = m.playingXI[tid]; var i = xi.indexOf(pid); var j = i + dir;
         if (j < 0 || j >= xi.length) return;
         xi.splice(i, 1); xi.splice(j, 0, pid);
-        Storage.saveMatch(m); render();
+        var res = await Storage.saveMatch(m);
+        if (saveFailed(res)) return;
+        render();
       };
     });
     var xiSave = $('#xi-save');
-    if (xiSave) xiSave.onclick = function () {
+    if (xiSave) xiSave.onclick = async function () {
       if (!editable) return toast('Not allowed.', 'error');
       var ok = true;
       [m.teamAId, m.teamBId].forEach(function (tid) {
@@ -1511,11 +1637,13 @@
         m.playingXI[tid] = ordered;
       });
       if (!ok) return;
-      Storage.saveMatch(m); Storage.logActivity(user().id, 'match.xi', matchTitle(t, m));
+      var res = await Storage.saveMatch(m);
+      if (saveFailed(res)) return;
+      Storage.logActivity(user().id, 'match.xi', matchTitle(t, m));
       toast('Playing XIs saved.'); render();
     };
     var sf = $('#start-form');
-    if (sf) sf.onsubmit = function (e) {
+    if (sf) sf.onsubmit = async function (e) {
       e.preventDefault();
       if (!can('match.setup', { match: m, tournament: t })) return toast('Not allowed.', 'error');
       var striker = $('#open-striker').value, nonStriker = $('#open-nonstriker').value, bowler = $('#open-bowler').value;
@@ -1527,17 +1655,26 @@
         openingStrikerId: striker, openingNonStrikerId: nonStriker, openingBowlerId: bowler,
         target: null, balls: [] }];
       score.currentInnings = 0; score.status = 'live';
-      Storage.clearRedo(m.id); // manually starting the match diverges from any undone timeline
-      Storage.saveScore(score, user().id);
-      m.status = 'live'; Storage.saveMatch(m);
-      if (!ctx.isStandalone && t.status === 'draft') { t.status = 'ongoing'; Storage.saveTournament(t); }
+      // startMatch persists score + live status (+ tournament draft ->
+      // ongoing) and clears the redo stack (manual start diverges).
+      var res = await Storage.startMatch(m, score, ctx.isStandalone ? null : t);
+      if (!res.ok) {
+        if (res.reason === 'already-started') {
+          toast('Match already started by another scorer — opening scoring.', 'error');
+          navigate('#/match/' + m.id + '/score'); render(); return;
+        }
+        return toast(res.error || 'Could not start the match.', 'error');
+      }
       Storage.logActivity(user().id, 'match.start', matchTitle(t, m));
       toast('Match started. Good luck!'); navigate('#/match/' + m.id + '/score');
     };
     var brs2 = $('#btn-redo-setup');
-    if (brs2) brs2.onclick = function () {
-      var res = Storage.redoLastBall(m.id, user(), null);
-      if (!res.ok) return toast(res.reason === 'match-completed' ? 'Match is completed — redo is locked.' : 'Nothing to redo.', 'error');
+    if (brs2) brs2.onclick = async function () {
+      var res = await Storage.scoreRedo(m.id, user(), null);
+      if (!res.ok) {
+        if (res.conflict) { toast('Score updated by another scorer — refreshed.', 'error'); render(); return; }
+        return toast(res.reason === 'match-completed' ? 'Match is completed — redo is locked.' : 'Nothing to redo.', 'error');
+      }
       Storage.logActivity(user().id, 'match.redo', matchTitle(t, m) + ' · match restarted from setup');
       toast('Match restarted — undone balls restored.');
       navigate('#/match/' + m.id + '/score'); render();
@@ -1589,7 +1726,7 @@
   function wireStandaloneTeams(app, m, ppt, editable) {
     if (!editable) return;
     var bulk = $('#sa-bulk-form', app);
-    if (bulk) bulk.onsubmit = function (e) {
+    if (bulk) bulk.onsubmit = async function (e) {
       e.preventDefault();
       var mm = Storage.getMatch(m.id);
       var teamId = $('#sa-bulk-team').value;
@@ -1598,7 +1735,8 @@
         return toast('No names found — paste names separated by commas or new lines.', 'error');
       }
       if (report.added.length) {
-        Storage.saveMatch(mm);
+        var res = await Storage.saveMatch(mm);
+        if (saveFailed(res)) return;
         Storage.logActivity(user().id, 'player.bulkAdd', matchTitle(tLike(mm), mm) + ': added ' + report.added.length + ' player(s) (standalone)');
       }
       var msg = 'Added ' + report.added.length + ' player' + (report.added.length === 1 ? '' : 's') + '.';
@@ -1608,9 +1746,9 @@
       render();
     };
     $all('.sa-player-form', app).forEach(function (form) {
-      form.onsubmit = function (e) {
+      form.onsubmit = async function (e) {
         e.preventDefault();
-        var r = Storage.addStandalonePlayer(m.id,
+        var r = await Storage.addStandalonePlayer(m.id,
           { name: form.elements.namedItem('pname').value, teamId: form.getAttribute('data-team'),
             role: form.elements.namedItem('prole').value }, ppt);
         if (!r.ok) return toast(r.reason === 'squad-full' ? 'Squad is full (' + ppt + ').' : 'Could not add player.', 'error');
@@ -1619,14 +1757,15 @@
       };
     });
     $all('.sa-rename-form', app).forEach(function (form) {
-      form.onsubmit = function (e) {
+      form.onsubmit = async function (e) {
         e.preventDefault();
         var mm = Storage.getMatch(m.id);
         var team = mm.standalone.teams.filter(function (x) { return x.id === form.getAttribute('data-team'); })[0];
         var name = form.elements.namedItem('tname').value.trim();
         if (!team || !name) return;
         team.name = name;
-        Storage.saveMatch(mm);
+        var res = await Storage.saveMatch(mm);
+        if (saveFailed(res)) return;
         Storage.logActivity(user().id, 'team.rename', 'Standalone team renamed to ' + name);
         toast('Team renamed.'); render();
       };
@@ -1636,9 +1775,11 @@
         var mm = Storage.getMatch(m.id);
         var p = mm.standalone.players.filter(function (x) { return x.id === btn.getAttribute('data-sa-del-player'); })[0];
         if (!p) return;
-        confirmModal('Remove player?', 'Remove "' + p.name + '" from the squad?', 'Remove', function () {
+        confirmModal('Remove player?', 'Remove "' + p.name + '" from the squad?', 'Remove', async function () {
           mm.standalone.players = mm.standalone.players.filter(function (x) { return x.id !== p.id; });
-          Storage.saveMatch(mm); toast('Player removed.'); render();
+          var res = await Storage.saveMatch(mm);
+          if (saveFailed(res)) return;
+          toast('Player removed.'); render();
         });
       };
     });
@@ -1668,20 +1809,24 @@
   }
   function wireScorersPanel(root, t, m) {
     var form = $('#scorer-form', root);
-    if (form) form.onsubmit = function (e) {
+    if (form) form.onsubmit = async function (e) {
       e.preventDefault();
       if (!can('match.assignScorer', { match: m, tournament: t })) return toast('Not allowed.', 'error');
       var uidSel = $('#scorer-user').value;
       if (!Auth.findUser(uidSel)) return toast('That user does not exist.', 'error');
       m.scorers = m.scorers || []; m.scorers.push(uidSel);
-      Storage.saveMatch(m); Storage.logActivity(user().id, 'match.assignScorer', matchTitle(t, m) + ': ' + userName(uidSel));
+      var res = await Storage.saveMatch(m);
+      if (saveFailed(res)) return;
+      Storage.logActivity(user().id, 'match.assignScorer', matchTitle(t, m) + ': ' + userName(uidSel));
       toast('Scorer assigned.'); render();
     };
     $all('[data-unscorer]', root).forEach(function (btn) {
-      btn.onclick = function () {
+      btn.onclick = async function () {
         if (!can('match.assignScorer', { match: m, tournament: t })) return toast('Not allowed.', 'error');
         m.scorers = m.scorers.filter(function (x) { return x !== btn.getAttribute('data-unscorer'); });
-        Storage.saveMatch(m); toast('Scorer removed.'); render();
+        var res = await Storage.saveMatch(m);
+        if (saveFailed(res)) return;
+        toast('Scorer removed.'); render();
       };
     });
   }
@@ -1832,7 +1977,7 @@
     };
     wireScorersPanel(app, t, m);
     wireMoMCard(t, m);
-    if (m.status === 'live') {
+    if (m.status === 'live' && !Backend.isCloud()) {
       var lastSeen = score ? score.updatedAt : '';
       pollTimer = setInterval(function () {
         if ($('#modal-backdrop')) return; // keep modal + scroll intact; retry next tick
@@ -2001,11 +2146,15 @@
         navigate('#/match/' + m.id + '/setup'); render();
       });
     };
-    function applyAndSave(ball) {
+    async function applyAndSave(ball) {
       if (!can('match.score', { match: Storage.getMatch(m.id), tournament: t })) return toast('Not allowed.', 'error');
-      // Multi-scorer safety: someone else may have scored since we loaded.
+      // Multi-scorer safety. Local mode: abort if another tab scored
+      // since we loaded. Cloud mode: the backend recomputes the ball
+      // against the freshest state (version-checked PUT + one retry)
+      // and refuses it only if the striker/bowler snapshots no longer
+      // match — so two scorers never lose or mis-credit a ball.
       var fresh = Storage.loadScore(m.id);
-      if (fresh && scoringSession.loadedUpdatedAt && fresh.updatedAt !== scoringSession.loadedUpdatedAt) {
+      if (!Backend.isCloud() && fresh && scoringSession.loadedUpdatedAt && fresh.updatedAt !== scoringSession.loadedUpdatedAt) {
         toast('Score was updated by ' + userName(fresh.updatedBy) + ' at ' + fmtTime(fresh.updatedAt) + ' — reloading latest.', 'error');
         scoringSession.loadedUpdatedAt = fresh.updatedAt;
         scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
@@ -2014,12 +2163,24 @@
       var cur = loadScoringState(t, Storage.getMatch(m.id));
       var res = Scoring.applyBall(cur.state, ball);
       if (!res.ok) return toast(res.error, 'error');
-      var storedBall = { batRuns: ball.batRuns || 0, extraType: ball.extraType || null, extraRuns: ball.extraRuns || 0,
-        wicket: ball.wicket || null, bowlerId: ball.bowlerId, strikerId: ball.strikerId, nonStrikerId: ball.nonStrikerId };
-      // appendBall persists the ball and clears the redo stack (a new
+      var intent = { batRuns: ball.batRuns || 0, extraType: ball.extraType || null, extraRuns: ball.extraRuns || 0,
+        wicket: ball.wicket || null, bowlerId: ball.bowlerId, strikerId: ball.strikerId, nonStrikerId: ball.nonStrikerId,
+        inningsIndex: cur.score ? cur.score.currentInnings : 0 };
+      // scoreBall persists the ball and clears the redo stack (a new
       // ball diverges from any undone timeline).
-      Storage.appendBall(m.id, storedBall, user().id);
-      Storage.logActivity(user().id, 'match.ball', matchTitle(t, m) + ' · ' + res.computed.description);
+      var saved = await Storage.scoreBall(m.id, intent, user().id);
+      if (!saved.ok) {
+        if (saved.conflict || saved.reason === 'stale-state') {
+          toast('Score updated by another scorer — refreshed. Please re-enter the ball.', 'error');
+          var scNow = Storage.loadScore(m.id);
+          scoringSession.loadedUpdatedAt = scNow ? scNow.updatedAt : null;
+          scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
+          render(); return;
+        }
+        if (saved.reason === 'match-completed') { toast('Match is completed — scoring is locked.', 'error'); render(); return; }
+        return toast(saved.error || 'Could not record the ball.', 'error');
+      }
+      Storage.logActivity(user().id, 'match.ball', matchTitle(t, m) + ' · ' + (saved.description || res.computed.description));
       refreshAfterSave();
     }
     function baseBall() {
@@ -2029,11 +2190,11 @@
     }
 
     var bsw = $('#btn-swap');
-    if (bsw) bsw.onclick = function () {
+    if (bsw) bsw.onclick = async function () {
       if (!can('match.score', { match: Storage.getMatch(m.id), tournament: t })) return toast('Not allowed.', 'error');
-      // Multi-scorer safety, same as ball entry.
+      // Multi-scorer safety, same as ball entry (cloud recomputes).
       var fresh = Storage.loadScore(m.id);
-      if (fresh && scoringSession.loadedUpdatedAt && fresh.updatedAt !== scoringSession.loadedUpdatedAt) {
+      if (!Backend.isCloud() && fresh && scoringSession.loadedUpdatedAt && fresh.updatedAt !== scoringSession.loadedUpdatedAt) {
         toast('Score was updated by ' + userName(fresh.updatedBy) + ' at ' + fmtTime(fresh.updatedAt) + ' — reloading latest.', 'error');
         scoringSession.loadedUpdatedAt = fresh.updatedAt;
         scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
@@ -2042,7 +2203,17 @@
       var cur = loadScoringState(t, Storage.getMatch(m.id));
       var v = Scoring.validateSwap(cur.state);
       if (!v.ok) return toast(v.error, 'error');
-      Storage.appendSwap(m.id, user().id);
+      var saved = await Storage.scoreSwap(m.id, user().id);
+      if (!saved.ok) {
+        if (saved.conflict) {
+          toast('Score updated by another scorer — refreshed.', 'error');
+          var scNow = Storage.loadScore(m.id);
+          scoringSession.loadedUpdatedAt = scNow ? scNow.updatedAt : null;
+          scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
+          render(); return;
+        }
+        return toast(saved.error || 'Could not swap batters.', 'error');
+      }
       var after = loadScoringState(t, Storage.getMatch(m.id));
       Storage.logActivity(user().id, 'match.swap', matchTitle(t, m) + ' · batters swapped');
       toast('Batters swapped — ' + playerName(t, after.state.strikerId) + ' now on strike');
@@ -2067,14 +2238,16 @@
       btn.onclick = function () { scoringSession.pickedBowlerId = btn.getAttribute('data-pick-bowler'); render(); };
     });
     var bu = $('#btn-undo');
-    if (bu) bu.onclick = function () {
+    if (bu) bu.onclick = async function () {
       if (bu.disabled) return;
       var wasEnded = s.inningsEnded, wasInnings = score.currentInnings;
-      var res = Storage.undoLastBall(m.id, user(), scoringSession.loadedUpdatedAt);
+      var res = await Storage.scoreUndo(m.id, user(), scoringSession.loadedUpdatedAt);
       if (!res.ok) {
-        if (res.reason === 'conflict') {
-          toast('Score was updated by ' + userName(res.updatedBy) + ' at ' + fmtTime(res.updatedAt) + ' — reloading latest.', 'error');
-          scoringSession.loadedUpdatedAt = res.updatedAt;
+        if (res.conflict || res.reason === 'conflict') {
+          toast(res.conflict ? 'Score updated by another scorer — refreshed.'
+            : 'Score was updated by ' + userName(res.updatedBy) + ' at ' + fmtTime(res.updatedAt) + ' — reloading latest.', 'error');
+          var scU = Storage.loadScore(m.id);
+          scoringSession.loadedUpdatedAt = res.updatedAt || (scU ? scU.updatedAt : null);
           scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
           render();
         } else if (res.reason === 'match-completed') {
@@ -2106,13 +2279,15 @@
       refreshAfterSave();
     };
     var brd = $('#btn-redo');
-    if (brd) brd.onclick = function () {
+    if (brd) brd.onclick = async function () {
       if (brd.disabled) return;
-      var res = Storage.redoLastBall(m.id, user(), scoringSession.loadedUpdatedAt);
+      var res = await Storage.scoreRedo(m.id, user(), scoringSession.loadedUpdatedAt);
       if (!res.ok) {
-        if (res.reason === 'conflict') {
-          toast('Score was updated by ' + userName(res.updatedBy) + ' at ' + fmtTime(res.updatedAt) + ' — reloading latest.', 'error');
-          scoringSession.loadedUpdatedAt = res.updatedAt;
+        if (res.conflict || res.reason === 'conflict') {
+          toast(res.conflict ? 'Score updated by another scorer — refreshed.'
+            : 'Score was updated by ' + userName(res.updatedBy) + ' at ' + fmtTime(res.updatedAt) + ' — reloading latest.', 'error');
+          var scR = Storage.loadScore(m.id);
+          scoringSession.loadedUpdatedAt = res.updatedAt || (scR ? scR.updatedAt : null);
           scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
           render();
         } else if (res.reason === 'match-completed') {
@@ -2134,32 +2309,40 @@
     };
     var bei = $('#btn-end-innings');
     if (bei) bei.onclick = function () {
-      confirmModal('End innings?', 'Close this innings now (e.g. declaration / rain-shortened)? The other innings or result follows.', 'End innings', function () {
-        var sc = Storage.loadScore(m.id);
-        sc.innings[sc.currentInnings].endedManually = true;
-        Storage.clearRedo(m.id); // manual end diverges from any undone timeline
-        Storage.saveScore(sc, user().id);
+      confirmModal('End innings?', 'Close this innings now (e.g. declaration / rain-shortened)? The other innings or result follows.', 'End innings', async function () {
+        // endInnings sets endedManually and clears the redo stack
+        // (manual end diverges from any undone timeline).
+        var res = await Storage.endInnings(m.id, user().id);
+        if (!res.ok) {
+          toast(res.conflict || res.reason === 'already-ended'
+            ? 'Score updated by another scorer — refreshed.' : (res.error || 'Could not end the innings.'), 'error');
+          refreshAfterSave(); return;
+        }
         Storage.logActivity(user().id, 'match.endInnings', matchTitle(t, m));
         refreshAfterSave();
       });
     };
     var bnr = $('#btn-nr');
     if (bnr) bnr.onclick = function () {
-      confirmModal('No result?', 'Mark this match as no-result (e.g. washed out)? Points: no-result points each.', 'Mark no result', function () {
-        var sc = Storage.loadScore(m.id);
-        m.result = { type: 'nr', winnerTeamId: null, text: 'No result', innings: inningsSummaries(t, m, sc) };
-        attachMoM(t, m, sc, m.result);
-        m.status = 'completed'; Storage.clearRedo(m.id); Storage.saveMatch(m);
-        sc.status = 'completed'; Storage.saveScore(sc, user().id);
+      confirmModal('No result?', 'Mark this match as no-result (e.g. washed out)? Points: no-result points each.', 'Mark no result', async function () {
+        var res = await Storage.finishMatch(m.id, function (mm, sc) { return computeNoResult(t, mm, sc); }, user().id);
+        if (!res.ok) {
+          toast(res.reason === 'already-completed' ? 'Match already finished by another scorer.' : (res.error || 'Could not mark no-result.'), 'error');
+          navigate('#/match/' + m.id); render(); return;
+        }
         Storage.logActivity(user().id, 'match.noResult', matchTitle(t, m));
         toast('Match marked no-result.'); navigate('#/match/' + m.id);
       });
     };
     var bf = $('#btn-finish');
-    if (bf) bf.onclick = function () {
-      var sc = Storage.loadScore(m.id);
-      var result = finalizeMatch(t, Storage.getMatch(m.id), sc);
-      toast(result.text); navigate('#/match/' + m.id);
+    if (bf) bf.onclick = async function () {
+      var res = await Storage.finishMatch(m.id, function (mm, sc) { return computeFinalResult(t, mm, sc); }, user().id);
+      if (!res.ok) {
+        toast(res.reason === 'already-completed' ? 'Match already finished by another scorer.' : (res.error || 'Could not finish the match.'), 'error');
+        navigate('#/match/' + m.id); render(); return;
+      }
+      Storage.logActivity(user().id, 'match.complete', matchTitle(t, m) + ' — ' + res.result.text);
+      toast(res.result.text); navigate('#/match/' + m.id);
     };
     wireInningsBreak(app, t, m, refreshAfterSave);
   }
@@ -2201,22 +2384,27 @@
     // The break's Undo button (id btn-undo) is wired by viewScoring's
     // shared undo handler — Storage.undoLastBall reopens innings 1.
     var form = $('#inn2-form');
-    if (form) form.onsubmit = function (e) {
+    if (form) form.onsubmit = async function (e) {
       e.preventDefault();
       if (!can('match.setup', { match: m, tournament: t })) return toast('Not allowed.', 'error');
       var striker = $('#inn2-striker').value, nonStriker = $('#inn2-nonstriker').value, bowler = $('#inn2-bowler').value;
       if (striker === nonStriker) return toast('Opening batters must differ.', 'error');
-      var sc = Storage.loadScore(m.id);
-      var s1 = Scoring.summary(replayInnings(t, m, sc.innings[0]));
-      var batTeam = sc.innings[0].bowlingTeamId, bowlTeam = sc.innings[0].battingTeamId;
-      sc.innings.push({ battingTeamId: batTeam, bowlingTeamId: bowlTeam,
-        battingOrder: scoringSession.inn2Order.slice(), bowlingXI: (m.playingXI[bowlTeam] || []).slice(),
-        openingStrikerId: striker, openingNonStrikerId: nonStriker, openingBowlerId: bowler,
-        target: s1.runs + 1, balls: [] });
-      sc.currentInnings = 1;
-      Storage.clearRedo(m.id); // manually starting innings 2 diverges from any undone timeline
-      Storage.saveScore(sc, user().id);
-      Storage.logActivity(user().id, 'match.innings2', matchTitle(t, m) + ' · target ' + (s1.runs + 1));
+      // buildMeta runs against the freshest score (cloud recompute on
+      // conflict), so the target always matches innings 1 as stored.
+      var res = await Storage.startInnings2(m.id, function (sc) {
+        var s1 = Scoring.summary(replayInnings(t, m, sc.innings[0]));
+        var batTeam = sc.innings[0].bowlingTeamId, bowlTeam = sc.innings[0].battingTeamId;
+        return { battingTeamId: batTeam, bowlingTeamId: bowlTeam,
+          battingOrder: scoringSession.inn2Order.slice(), bowlingXI: (m.playingXI[bowlTeam] || []).slice(),
+          openingStrikerId: striker, openingNonStrikerId: nonStriker, openingBowlerId: bowler,
+          target: s1.runs + 1, balls: [] };
+      }, user().id);
+      if (!res.ok) {
+        toast(res.reason === 'already-started' ? 'Innings 2 already started by another scorer — refreshed.'
+          : (res.error || 'Could not start innings 2.'), 'error');
+        refreshAfterSave(); return;
+      }
+      Storage.logActivity(user().id, 'match.innings2', matchTitle(t, m) + ' · target ' + res.target);
       scoringSession.inn2Order = null;
       refreshAfterSave();
     };
@@ -2299,9 +2487,9 @@
       '<button class="btn btn-primary" type="submit" style="margin-top:1rem;width:100%">Login</button></form>' +
       '<p class="small muted" style="margin-top:1rem">Fresh install? Log in as <strong>admin / admin123</strong>, then change the password and create accounts for your scorers.<br>' +
       'There is no public sign-up: an admin creates accounts. Visitors can watch matches without logging in.</p></div>';
-    $('#login-form').onsubmit = function (e) {
+    $('#login-form').onsubmit = async function (e) {
       e.preventDefault();
-      var r = Auth.login($('#li-user').value, $('#li-pass').value);
+      var r = await Auth.login($('#li-user').value, $('#li-pass').value);
       if (!r.ok) return toast(r.error, 'error');
       toast('Welcome, ' + r.user.displayName + '.'); navigate('#/dashboard'); render();
     };
@@ -2345,9 +2533,9 @@
       '<div><label for="pw-new">New password (min 6)</label><input type="password" id="pw-new" required></div></div>' +
       '<button class="btn btn-primary" type="submit" style="margin-top:.7rem">Change password</button></form></div>';
     app.innerHTML = html;
-    $('#pw-form').onsubmit = function (e) {
+    $('#pw-form').onsubmit = async function (e) {
       e.preventDefault();
-      var r = Auth.changeOwnPassword(u, $('#pw-cur').value, $('#pw-new').value);
+      var r = await Auth.changeOwnPassword(u, $('#pw-cur').value, $('#pw-new').value);
       if (!r.ok) return toast(r.error, 'error');
       toast('Password changed.'); render();
     };
@@ -2382,9 +2570,9 @@
     });
     html += '</tbody></table></div></div>';
     app.innerHTML = html;
-    $('#nu-form').onsubmit = function (e) {
+    $('#nu-form').onsubmit = async function (e) {
       e.preventDefault();
-      var r = Auth.createUser(user(), { username: $('#nu-user').value, displayName: $('#nu-name').value,
+      var r = await Auth.createUser(user(), { username: $('#nu-user').value, displayName: $('#nu-name').value,
         password: $('#nu-pass').value, role: $('#nu-role').value });
       if (!r.ok) return toast(r.error, 'error');
       toast('User created.'); render();
@@ -2398,8 +2586,8 @@
           '<label class="check-line" style="margin-top:.7rem"><input type="checkbox" id="eu-active"' + (u.active ? ' checked' : '') + '> Active (deactivated users cannot log in)</label>' +
           '<div class="row" style="justify-content:flex-end;margin-top:1rem"><button class="btn" id="eu-cancel">Cancel</button><button class="btn btn-primary" id="eu-ok">Save</button></div>');
         $('#eu-cancel').onclick = closeModal;
-        $('#eu-ok').onclick = function () {
-          var r = Auth.updateUser(user(), u.id, { displayName: $('#eu-name').value, role: $('#eu-role').value, active: $('#eu-active').checked });
+        $('#eu-ok').onclick = async function () {
+          var r = await Auth.updateUser(user(), u.id, { displayName: $('#eu-name').value, role: $('#eu-role').value, active: $('#eu-active').checked });
           if (!r.ok) return toast(r.error, 'error');
           closeModal(); toast('User updated.'); render();
         };
@@ -2412,8 +2600,8 @@
           '<label for="rp-pass">New password (min 6)</label><input type="text" id="rp-pass">' +
           '<div class="row" style="justify-content:flex-end;margin-top:1rem"><button class="btn" id="rp-cancel">Cancel</button><button class="btn btn-primary" id="rp-ok">Reset</button></div>');
         $('#rp-cancel').onclick = closeModal;
-        $('#rp-ok').onclick = function () {
-          var r = Auth.resetPassword(user(), u.id, $('#rp-pass').value);
+        $('#rp-ok').onclick = async function () {
+          var r = await Auth.resetPassword(user(), u.id, $('#rp-pass').value);
           if (!r.ok) return toast(r.error, 'error');
           closeModal(); toast('Password reset for ' + u.username + '.'); render();
         };
@@ -2422,8 +2610,8 @@
     $all('[data-del-user]', app).forEach(function (btn) {
       btn.onclick = function () {
         var u = Auth.findUser(btn.getAttribute('data-del-user'));
-        confirmModal('Delete user?', 'Delete "' + u.username + '"? Their tournaments remain but lose their owner account.', 'Delete', function () {
-          var r = Auth.deleteUser(user(), u.id);
+        confirmModal('Delete user?', 'Delete "' + u.username + '"? Their tournaments remain but lose their owner account.', 'Delete', async function () {
+          var r = await Auth.deleteUser(user(), u.id);
           if (!r.ok) return toast(r.error, 'error');
           toast('User deleted.'); render();
         });
@@ -2456,9 +2644,10 @@
   function viewAdminData(app) {
     if (!adminGuard(app)) return;
     var tournaments = Storage.loadTournaments();
+    var where = Backend.isCloud() ? 'on the server (shared by every device)' : 'in this browser';
     app.innerHTML = '<h1>Data — backup &amp; restore</h1>' +
-      '<div class="card"><h3>Full backup</h3><p class="small muted">Downloads every cricket_* key (users, tournaments, matches, scores, settings, activity) as one JSON file. ' +
-      'Importing replaces the whole dataset in this browser.</p>' +
+      '<div class="card"><h3>Full backup</h3><p class="small muted">Downloads the full dataset (users, tournaments, matches, scores, settings, activity) as one JSON file. ' +
+      'Importing replaces the whole dataset ' + where + '. The same file format works in both modes — export locally, import in the cloud to migrate.</p>' +
       '<div class="row"><button class="btn btn-primary" id="btn-export-all">Export full dataset JSON</button></div>' +
       '<label for="import-file" style="margin-top:1rem">Import backup JSON</label>' +
       '<input type="file" id="import-file" accept=".json,application/json">' +
@@ -2469,14 +2658,16 @@
           '<button class="btn btn-sm" data-export-t="' + t.id + '">Export JSON</button></div>';
       }).join('') : '<div class="empty">No tournaments.</div>') + '</div>' +
       '<div class="card card-danger"><h3>Danger zone — factory reset</h3>' +
-      '<p class="small muted">Erase <strong>all</strong> cricket data in this browser — every user, tournament, match, and score — ' +
+      '<p class="small muted">Erase <strong>all</strong> cricket data ' + where + ' — every user, tournament, match, and score — ' +
       'and start completely fresh with only the default admin account (<code>admin</code> / <code>admin123</code>). ' +
       'Export a full backup first if you might need this data again.</p>' +
       '<button class="btn btn-danger" id="btn-factory-reset">Reset app data…</button></div>';
-    $('#btn-export-all').onclick = function () {
-      downloadJSON('cricket-backup-' + new Date().toISOString().slice(0, 10) + '.json', Storage.exportDataset());
-      Storage.logActivity(user().id, 'data.export', 'Full dataset exported');
-      toast('Backup downloaded.');
+    $('#btn-export-all').onclick = async function () {
+      try {
+        downloadJSON('cricket-backup-' + new Date().toISOString().slice(0, 10) + '.json', await Storage.exportDataset());
+        Storage.logActivity(user().id, 'data.export', 'Full dataset exported');
+        toast('Backup downloaded.');
+      } catch (e) { toast(e.message || 'Export failed.', 'error'); }
     };
     $('#btn-import').onclick = function () {
       var file = $('#import-file').files[0];
@@ -2487,8 +2678,8 @@
         try { data = JSON.parse(reader.result); } catch (e) { return toast('File is not valid JSON.', 'error'); }
         var v = Storage.validateDataset(data);
         if (!v.ok) return toast(v.error, 'error');
-        confirmModal('Replace dataset?', 'Importing replaces ALL cricket data in this browser (users, tournaments, matches, scores). Continue?', 'Replace dataset', function () {
-          var r = Storage.importDataset(data);
+        confirmModal('Replace dataset?', 'Importing replaces ALL cricket data ' + where + ' (users, tournaments, matches, scores). Continue?', 'Replace dataset', async function () {
+          var r = await Storage.importDataset(data);
           if (!r.ok) return toast(r.error, 'error');
           toast('Dataset imported. Please log in again.'); navigate('#/login'); render();
         });
@@ -2496,18 +2687,21 @@
       reader.readAsText(file);
     };
     $all('[data-export-t]', app).forEach(function (btn) {
-      btn.onclick = function () {
+      btn.onclick = async function () {
         var t = Storage.getTournament(btn.getAttribute('data-export-t'));
-        downloadJSON('tournament-' + t.id + '.json', Storage.exportTournament(t.id));
-        toast('Tournament exported.');
+        try {
+          downloadJSON('tournament-' + t.id + '.json', await Storage.exportTournament(t.id));
+          toast('Tournament exported.');
+        } catch (e) { toast(e.message || 'Export failed.', 'error'); }
       };
     });
     $('#btn-factory-reset').onclick = function () {
       typedConfirmModal('Reset app data?',
-        'This permanently deletes every user, tournament, match, and score stored in this browser, then reseeds a fresh app with only the admin account. You will be logged out.',
-        'RESET', 'Reset everything', function () {
+        'This permanently deletes every user, tournament, match, and score stored ' + where + ', then reseeds a fresh app with only the admin account. You will be logged out.',
+        'RESET', 'Reset everything', async function () {
           if (!can('data.reset')) return toast('Admin only.', 'error');
-          Storage.factoryReset();
+          var r = await Storage.factoryReset();
+          if (r && !r.ok) return toast(r.error || 'Reset failed.', 'error');
           toast('App reset — fresh start. Log in as admin / admin123.');
           navigate('#/'); render();
         });
@@ -2515,9 +2709,38 @@
   }
 
   /* ---------- init ---------- */
+  // Cloud live updates: the backend polls /api/changes and reports
+  // what changed. Never clobber an open modal (defer to closeModal);
+  // on the scoring page, warn + reset picks when another scorer's
+  // ball lands, mirroring the local cross-tab behavior.
+  function handleRemoteChange(info) {
+    if ($('#modal-backdrop')) { pendingRemoteRender = true; return; }
+    var seg = currentRoute.segments || [];
+    if (seg[0] === 'match' && seg[2] === 'score' && scoringSession) {
+      var fresh = Storage.loadScore(seg[1]);
+      var freshAt = fresh ? fresh.updatedAt : null;
+      if (freshAt !== scoringSession.loadedUpdatedAt) {
+        toast('Score updated by ' + userName(fresh && fresh.updatedBy) + ' — refreshed.', 'error');
+        scoringSession.loadedUpdatedAt = freshAt;
+        scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
+      }
+    }
+    render();
+  }
+  Backend.setHandlers({
+    onRemoteChange: handleRemoteChange,
+    onAuthLost: function () {
+      toast('Session expired — please log in again.', 'error');
+      var seg = currentRoute.segments || [];
+      if (seg[0] === 'admin' || seg[0] === 'dashboard') navigate('#/login');
+      render();
+    },
+    onModeChange: updateModeBadge
+  });
   window.addEventListener('hashchange', render);
   window.addEventListener('storage', function (e) {
-    // Cross-tab live updates: another tab scored / edited data.
+    // Cross-tab live updates (local mode only; cloud polls instead).
+    if (Backend.isCloud()) return;
     if (!e.key || e.key.indexOf('cricket_') !== 0) return;
     var seg = currentRoute.segments || [];
     var modalOpen = !!$('#modal-backdrop');
@@ -2535,6 +2758,7 @@
     }
     render();
   });
-  Storage.seedIfNeeded();
-  render();
+  var appEl = $('#app');
+  if (appEl) appEl.innerHTML = '<div class="empty">Loading…</div>';
+  Backend.init().then(function () { render(); });
 })();

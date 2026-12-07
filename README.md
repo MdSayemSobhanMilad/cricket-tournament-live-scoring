@@ -1,11 +1,61 @@
-# Cricket Tournament & Live Scoring — Browser-Only Web App
+# Cricket Tournament & Live Scoring
 
-A fully client-side cricket tournament management and live ball-by-ball scoring
-app built with plain HTML, CSS, and vanilla JavaScript. No backend, no
-database, no frameworks, no build tools, no external/CDN resources. All data
-lives in the browser's `localStorage` (session in `sessionStorage`).
+Cricket tournament management and live ball-by-ball scoring, built with plain
+HTML, CSS, and vanilla JavaScript — no frontend frameworks, no build tools,
+no external/CDN resources. The app runs in **two modes**, auto-detected at
+load (the footer badge shows which one you are in):
 
-## How to run
+- **☁ Cloud mode (recommended for real tournaments):** deployed on **Vercel**
+  with data saved server-side in **Neon Postgres**. Every browser and phone
+  sees the same live data — scorers score from their own devices, spectators
+  watch from anywhere, and co-owners/co-organizers work from their own
+  phones. Real server-side logins (bcrypt passwords + JWT sessions) and
+  server-enforced permissions. See **Deploy on Vercel** below.
+- **Local mode:** open `index.html` from disk (`file://`) or any static host
+  without the API. Everything runs in the browser with data in
+  `localStorage` — fully offline, but per-device (the original behavior).
+
+## Deploy on Vercel (shared cloud data)
+
+One-time setup, about five minutes:
+
+1. **Import the repo:** in [Vercel](https://vercel.com), *Add New → Project*,
+   import this GitHub repository. Framework preset: **Other**. Root
+   directory: the repo root. No build command, no output directory — Vercel
+   serves the static site as-is and picks up the `api/` serverless
+   functions automatically.
+2. **Add the database:** in the project, *Storage → Marketplace → Neon
+   Serverless Postgres* → free plan → **Connect** to the project. This
+   provisions Postgres and injects `DATABASE_URL` automatically.
+3. **Add two environment variables:** *Settings → Environment Variables*:
+   - `JWT_SECRET` — a long random string (signs login tokens). Generate one:
+     `node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`
+   - `SETUP_TOKEN` — any random string (guards the one-time setup endpoint).
+4. **Deploy** (or redeploy, if the first deploy happened before steps 2–3).
+5. **Initialize the database once:** visit
+   `https://<your-project>.vercel.app/api/setup?token=YOUR_SETUP_TOKEN` in
+   your browser. It creates the tables and seeds the admin account. It is
+   safe to call again (idempotent) — you may delete `SETUP_TOKEN` afterwards
+   if you prefer.
+6. **Log in** as `admin` / `admin123`, change the password immediately
+   (Dashboard → Change password), then create accounts for your scorers and
+   co-owners (Admin → Users). They log in from their own phones — assignments
+   and scoring now work across devices.
+7. **Migrating existing local data?** In local mode, Admin → Data → *Export
+   full dataset JSON*; then in cloud mode, log in as admin → Admin → Data →
+   *Import & replace dataset*. Passwords keep working (legacy local hashes
+   are upgraded to bcrypt on first login).
+
+Cloud notes: live updates poll every ~2.5 seconds, so spectators see a new
+ball within a few seconds. Two scorers can score the same match from
+different phones: score writes are version-checked, and a ball entered
+against a stale view is recomputed against the fresh state (or refused with
+a "refreshed — re-enter" message if the batters changed) — balls are never
+lost or double-counted. The Neon free tier pauses compute after ~5 minutes
+idle, so the first request after a quiet spell can take a second or two;
+during a match it stays warm. Cloud mode needs an internet connection.
+
+## How to run (local mode)
 
 1. Unzip/copy this folder anywhere.
 2. Open **`index.html`** in any modern browser (double-click works — the app
@@ -14,11 +64,12 @@ lives in the browser's `localStorage` (session in `sessionStorage`).
    matches. Log in as the default admin (below) and create your first
    tournament.
 
-> **Important:** `localStorage` is per-browser, per-device. Score and watch in
-> the **same browser**: open the scoring page in one tab and the public
-> scorecard in another tab of the same browser — the public view updates live
-> (via the `storage` event + 2-second polling). To move data to another
-> device/browser, use Export/Import (below).
+> **Important (local mode):** `localStorage` is per-browser, per-device.
+> Score and watch in the **same browser**: open the scoring page in one tab
+> and the public scorecard in another tab of the same browser — the public
+> view updates live (via the `storage` event + 2-second polling). To move
+> data to another device/browser, use Export/Import (below) — or deploy the
+> cloud version and import once.
 
 ## Default account (seeded on first load)
 
@@ -128,9 +179,10 @@ activity-log entry:
   you can re-score from scratch. This is the only correction path after a
   match is completed, since Undo/Redo lock once the result is final.
 - **Factory reset** (admin only) — Admin → **Data** → Danger zone. Type
-  `RESET` to confirm: every user, tournament, match, and score in this
-  browser is erased and the app reseeds fresh with only the default admin
-  account. This is the guaranteed path to a completely clean page.
+  `RESET` to confirm: every user, tournament, match, and score is erased
+  (this browser in local mode; the server database in cloud mode) and the
+  app reseeds fresh with only the default admin account. This is the
+  guaranteed path to a completely clean page.
 
 ## Standalone matches (no tournament needed)
 
@@ -213,10 +265,15 @@ defaults), and ball type. You become the match owner.
    (win by runs/wickets, tie, or no-result) is computed and the points table
    updates. Use **End innings** for declarations/shortened innings and
    **No result** for washouts.
-6. Multi-scorer safety: the score record stores `updatedBy`/`updatedAt`. If
-   another tab/user scored since you loaded, your next ball triggers a
-   reload warning instead of overwriting. "Last updated by/at" is shown on
-   scoring and public scorecards.
+6. Multi-scorer safety: the score record stores `updatedBy`/`updatedAt`.
+   In **local mode**, if another tab scored since you loaded, your next ball
+   triggers a reload warning instead of overwriting. In **cloud mode**,
+   score writes are version-checked on the server: if another scorer's ball
+   landed first, your ball is recomputed against the fresh state and saved
+   on top (or, if the batters at the crease changed, refused with a
+   "refreshed — re-enter the ball" message so runs are never credited to
+   the wrong batter). Undo/redo/swap and innings starts follow the same
+   rule. "Last updated by/at" is shown on scoring and public scorecards.
 
 ## Scorecard PDF download
 
@@ -290,14 +347,17 @@ matches between the tied teams).
 
 ## Backup: Export / Import JSON
 
-- **Full backup** (Admin → Data): *Export full dataset JSON* downloads every
-  `cricket_*` key. *Import & replace dataset* validates the file, asks for
-  confirmation, replaces all data in this browser, and logs you out (log in
-  with an account from the backup).
+- **Full backup** (Admin → Data): *Export full dataset JSON* downloads the
+  complete dataset (every `cricket_*` key locally; the same JSON shape from
+  the server in cloud mode). *Import & replace dataset* validates the file,
+  asks for confirmation, replaces all data, and logs you out (log in with an
+  account from the backup). The format is identical in both modes, so a
+  local export imports cleanly into the cloud and vice versa.
 - **Per-tournament export** (Tournament → Overview, or Admin → Data):
   downloads one tournament with its matches and scores.
-- To migrate devices: export on the old device, open the app on the new
-  device, log in as admin, import.
+- To migrate devices (local mode): export on the old device, open the app
+  on the new device, log in as admin, import. To move to the cloud: export
+  locally, then import once in cloud mode as admin.
 
 ## localStorage schema
 
@@ -325,19 +385,43 @@ js/scoring.js               Pure scoring engine (no DOM; Node-testable via UMD)
 js/points.js                Points table + NRR (pure, Node-testable)
 js/settings.js              Settings inheritance Global → Tournament → Match
 js/stats.js                 Man of the Match impact points + tournament stats (pure, Node-testable)
-js/storage.js               localStorage schema, seed data, export/import, undo/redo, bulk add, standalone matches, swap events
-js/auth.js                  Login/logout, session, admin user management
-js/permissions.js           Central can(action, resource) + permission matrix
+js/storage.js               localStorage schema, seed data, export/import, undo/redo, bulk add, standalone matches, swap events, pure scoreOps
+js/auth.js                  Local-mode login/logout, session, admin user management
+js/permissions.js           Central can(action, resource) + permission matrix (shared by browser and API)
 js/scrollkeeper.js          Scroll preservation across re-renders (pure helper, Node-testable)
 js/pdf.js                   Hand-written PDF scorecard generator (pure, Node-testable)
+js/config.js                Backend config (API base, probe timeout, poll interval)
+js/backend.js               Local/cloud data backend: mode detect, cloud cache + polling, version-checked score writes with 409 recompute
 js/app.js                   Router, all views, scoring UI, toasts/modals
+api/                        Vercel serverless functions (Node, CommonJS)
+api/_lib/db.js              Neon Postgres + in-memory test double (JSONB documents, version-checked scores, tombstones)
+api/_lib/auth.js            bcrypt passwords (legacy FNV upgrade), JWT sessions with dataset epoch
+api/_lib/handlers.js        All endpoint logic; re-checks permissions via js/permissions.js
+api/_lib/http.js            Thin HTTP adapter (auth, body, not-setup guard)
 tests/scoring.test.js       Node tests for the engine + points (run: node tests/scoring.test.js)
 tests/storage.test.js       Node tests for seed/migration/reset/undo/redo/bulk add (run: node tests/storage.test.js)
 tests/stats.test.js         Node tests for MoM points + tournament stats (run: node tests/stats.test.js)
 tests/scroll.test.js        Node tests for scroll preservation (run: node tests/scroll.test.js)
 tests/pdf.test.js           Node tests for the PDF generator (run: node tests/pdf.test.js)
+tests/api.test.js           Node tests for the cloud API handlers vs in-memory DB (run: node tests/api.test.js)
+package.json                API dependencies (@neondatabase/serverless, bcryptjs, jsonwebtoken) + npm test
+vercel.json                 Vercel function config + no-store API headers
+.env.example                DATABASE_URL / JWT_SECRET / SETUP_TOKEN reference
+docs/SRS.md                 Software Requirements Specification (v2.0, incl. cloud API)
 README.md                   This file
 ```
+
+Cloud API (all JSON; `Authorization: Bearer <JWT>` for mutations; public
+reads where the app is public): `GET /api/health`, `POST|GET /api/setup`
+(token-guarded, idempotent), `POST /api/auth/login`, `GET /api/auth/me`,
+`POST /api/auth/change-password`, `GET /api/state` (bootstrap: settings,
+visible tournaments/matches, score index + live scores, users-lite),
+`GET /api/changes?since=` (watermark sync + tombstones), `GET|PUT
+/api/scores/:matchId` (version-checked), `PUT|DELETE /api/tournaments/:id`,
+`POST|DELETE /api/tournaments/:id/assignments[/:userId]`, `PUT|DELETE
+/api/matches/:id`, `POST /api/matches/:id/reset-score`, `PUT /api/settings`,
+`POST /api/users`, `PUT|DELETE /api/users/:id`, `GET /api/export`,
+`POST /api/import`, `POST /api/reset`, `GET|POST /api/activity`.
 
 Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|points|stats|teams|settings|assignments` ·
 `#/match/:id` public scorecard · `#/match/:id/score` scoring · `#/match/:id/setup` ·
@@ -347,12 +431,21 @@ Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|
 ## Tests
 
 ```
-node tests/scoring.test.js
-node tests/storage.test.js
-node tests/stats.test.js
-node tests/scroll.test.js
-node tests/pdf.test.js
+npm test
 ```
+
+runs all six suites (164 tests): scoring (20), storage (36), stats (7),
+scroll (5), pdf (7), and the cloud API (89). Individual suites:
+`node tests/<name>.test.js`.
+
+API tests run the real handlers against an in-memory database: setup
+idempotency, login/JWT (including epoch invalidation after reset/import),
+permission enforcement (scorer cannot delete a tournament, co-owner can,
+co-organizer cannot grant co-owner, owner protected), score version
+conflicts (409 + retry), changes watermark + tombstones, private-tournament
+visibility, match diff-authorization (edit/setup/score/award/scorers field
+groups), export/import round-trip, legacy FNV password upgrade to bcrypt,
+user-delete reference stripping, and factory reset reseeding.
 
 Stats tests cover the Man of the Match points arithmetic (milestones,
 strike-rate and economy tiers, hauls, fielding, winning bonus), MoM
@@ -390,15 +483,25 @@ permission/conflict guards, manually-ended innings reopening).
 
 ## Known limitations (read before real use)
 
-- **Client-side auth is demo-grade, not real security.** Passwords are
-  stored as a simple synchronous hash in localStorage; anyone with access to
-  the browser/device can read or alter the data. Use this for friendly/
-  office tournaments, not for anything adversarial. Change the default
-  admin password.
-- **Data lives in one browser.** Clearing site data deletes it — export
-  backups regularly. There is no sync between devices except manual
+- **Local-mode auth is demo-grade, not real security.** In local mode,
+  passwords are stored as a simple synchronous hash in localStorage; anyone
+  with access to the browser/device can read or alter the data. **Cloud
+  mode** uses real server-side auth (bcrypt + JWT) and enforces every
+  permission on the server, so it is suitable for a real shared tournament —
+  still change the default admin password and use strong `JWT_SECRET` /
+  `SETUP_TOKEN` values.
+- **Local-mode data lives in one browser.** Clearing site data deletes it —
+  export backups regularly. There is no sync between devices except manual
   export/import. Live cross-tab updates work within one browser; viewers on
   other devices will not see updates until data is exported/imported.
+  **Cloud mode** removes this limitation: data lives in Neon Postgres and
+  every device sees the same live state (polling ~2.5 s). Keep exporting
+  backups before big changes anyway.
+- **Cloud mode needs internet and a Vercel + Neon account** (free tiers are
+  enough for a tournament). Neon's free compute pauses after ~5 idle
+  minutes, so the first request after a quiet spell is slower. If the
+  network drops mid-match, scoring pauses until it returns — keep the paper
+  scoresheet as backup for important matches.
 - One innings pair per match (limited-overs style). Test matches are
   supported only as unlimited-overs single-innings-per-side games.
 - Super overs / DLS are not implemented; ties stand as ties (points per
