@@ -23,6 +23,8 @@ global.sessionStorage = makeStorage();
 
 const Settings = require('../js/settings.js'); // sets global.Settings (storage.js depends on it)
 const Scoring = require('../js/scoring.js');
+const Stats = require('../js/stats.js');
+const Points = require('../js/points.js');
 require('../js/permissions.js'); // sets global.Permissions (undo permission checks)
 const Storage = require('../js/storage.js');
 
@@ -572,6 +574,323 @@ test('wicket-keeper can bowl: role never blocks eligibility; over rules still ap
   const wkElig = elig.filter(e => e.playerId === 'wk1')[0];
   eq(wkElig.eligible, false, 'WK blocked at max overs');
   ok(/max 2 overs/.test(wkElig.reason), 'reason is max-overs limit, not role');
+});
+
+/* ---------------- Swap batters: undo/redo over the event log ---------------- */
+
+test('swap: undo removes the swap event (ends restored, ball count unchanged); redo restores it', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 2 }); // a1 on strike, 2 runs
+  eq(derive(Storage.loadScore('m1'), settings).strikerId, 'a1', 'a1 on strike');
+  ok(Storage.appendSwap('m1', 'u_admin').ok, 'swap appended');
+  eq(derive(Storage.loadScore('m1'), settings).strikerId, 'a2', 'a2 on strike after swap');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 1, 'ballCount counts balls only');
+  eq(Storage.eventCount(Storage.loadScore('m1')), 2, 'eventCount includes the swap');
+  const u = Storage.undoLastBall('m1', admin);
+  ok(u.ok, 'undo ok');
+  eq(u.undoneSwap, true, 'undo reports the swap');
+  eq(u.ballsRemaining, 1, 'ball count unchanged by swap undo');
+  eq(u.matchResetToUpcoming, false, 'match still live');
+  eq(derive(Storage.loadScore('m1'), settings).strikerId, 'a1', 'ends restored by undo');
+  const r = Storage.redoLastBall('m1', admin);
+  ok(r.ok, 'redo ok');
+  eq(r.redoneSwap, true, 'redo reports the swap');
+  eq(r.ballsRemaining, 1, 'ball count unchanged by swap redo');
+  eq(derive(Storage.loadScore('m1'), settings).strikerId, 'a2', 'swap restored by redo');
+  // A new ball after the swap is credited to the swapped-in striker.
+  scoreBall(settings, { batRuns: 3 });
+  const st = Scoring.replay(cfgOf(Storage.loadScore('m1').innings[0], settings), Storage.loadScore('m1').innings[0].balls);
+  eq(st.batting.a2.runs, 3, 'a2 credited after swap');
+  eq(st.batting.a1.runs, 2, 'a1 keeps earlier runs');
+});
+
+test('swap: swap-only log undoes to event zero (match upcoming); redo restarts with swap', () => {
+  const { admin, settings } = undoSetup();
+  ok(Storage.appendSwap('m1', 'u_admin').ok, 'swap before any ball');
+  eq(derive(Storage.loadScore('m1'), settings).strikerId, 'a2', 'a2 on strike');
+  eq(Storage.ballCount(Storage.loadScore('m1')), 0, 'no balls yet');
+  const u = Storage.undoLastBall('m1', admin);
+  ok(u.ok && u.undoneSwap === true, 'swap undone');
+  eq(u.matchResetToUpcoming, true, 'event zero resets to upcoming');
+  eq(Storage.loadScore('m1'), null, 'score record removed');
+  eq(Storage.getMatch('m1').status, 'upcoming', 'match upcoming');
+  const r = Storage.redoLastBall('m1', admin);
+  ok(r.ok && r.matchRestarted === true, 'redo restarts match');
+  eq(r.ballsRemaining, 0, 'still zero balls');
+  eq(derive(Storage.loadScore('m1'), settings).strikerId, 'a2', 'swap restored on restart');
+  // New ball diverges: redo stack cleared by appendBall.
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo swap again');
+  eq(Storage.redoCount('m1'), 1, 'redo available');
+  // Match is upcoming with no score record; simulate restart then a ball.
+  const sc = Storage.newScoreRecord('m1');
+  sc.innings = [{ battingTeamId: 'A', bowlingTeamId: 'B',
+    battingOrder: ['a1', 'a2', 'a3', 'a4', 'a5'], bowlingXI: ['b1', 'b2', 'b3', 'b4', 'b5'],
+    openingStrikerId: 'a1', openingNonStrikerId: 'a2', openingBowlerId: 'b5', target: null, balls: [] }];
+  sc.currentInnings = 0; sc.status = 'live';
+  Storage.saveScore(sc, 'u_admin');
+  const m = Storage.getMatch('m1'); m.status = 'live'; Storage.saveMatch(m);
+  scoreBall(settings, { batRuns: 1 });
+  eq(Storage.redoCount('m1'), 0, 'new ball cleared redo');
+});
+
+test('swap: swap after undo clears redo (divergence), like a new ball', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 1 });
+  scoreBall(settings, { batRuns: 1 });
+  ok(Storage.undoLastBall('m1', admin).ok, 'undo one ball');
+  eq(Storage.redoCount('m1'), 1, 'redo available');
+  ok(Storage.appendSwap('m1', 'u_admin').ok, 'swap instead of redo');
+  eq(Storage.redoCount('m1'), 0, 'swap cleared redo');
+  eq(Storage.redoLastBall('m1', admin).reason, 'nothing-to-redo', 'redo refused');
+});
+
+/* ---------------- Delete match cascades (live + completed) ---------------- */
+
+test('deleteMatch: live match cascade removes score + redo, leaves others intact', () => {
+  const { admin, settings } = undoSetup();
+  scoreBall(settings, { batRuns: 4 });
+  scoreBall(settings, { batRuns: 1 });
+  ok(Storage.undoLastBall('m1', admin).ok, 'seed a redo entry');
+  eq(Storage.redoCount('m1'), 1, 'redo stack present');
+  Storage.saveMatches(Storage.loadMatches().concat([
+    { id: 'm2', tournamentId: 't1', teamAId: 'A', teamBId: 'B', status: 'upcoming', scorers: [], result: null }]));
+  Storage.deleteMatch('m1');
+  eq(Storage.getMatch('m1'), null, 'live match deleted');
+  eq(Storage.loadScore('m1'), null, 'score removed');
+  eq(Storage.redoCount('m1'), 0, 'redo stack removed');
+  ok(Storage.getMatch('m2'), 'other match untouched');
+  ok(Storage.getTournament('t1'), 'tournament untouched');
+});
+
+test('deleteMatch: completed match cascade removes score; points table recomputes without it', () => {
+  const { settings } = undoSetup();
+  scoreBall(settings, { batRuns: 4 });
+  const m = Storage.getMatch('m1');
+  m.status = 'completed';
+  m.result = { type: 'win', winnerTeamId: 'A', loserTeamId: 'B', marginType: 'runs', margin: 4,
+    text: 'Alpha won by 4 runs',
+    innings: [{ teamId: 'A', runs: 4, wickets: 0, legalBalls: 6, allOut: false, oversQuota: 5 },
+              { teamId: 'B', runs: 0, wickets: 4, legalBalls: 6, allOut: true, oversQuota: 5 }] };
+  Storage.saveMatch(m);
+  const t = Storage.getTournament('t1');
+  const tableBefore = Points.computePointsTable(t.teams, Storage.loadMatches().filter(x => x.tournamentId === 't1'), settings);
+  eq(tableBefore.filter(r => r.teamId === 'A')[0].Pts, 2, 'Alpha has 2 pts before delete');
+  Storage.deleteMatch('m1');
+  eq(Storage.getMatch('m1'), null, 'completed match deleted');
+  eq(Storage.loadScore('m1'), null, 'score removed');
+  const tableAfter = Points.computePointsTable(t.teams, Storage.loadMatches().filter(x => x.tournamentId === 't1'), settings);
+  eq(tableAfter.filter(r => r.teamId === 'A')[0].Pts, 0, 'points recomputed without deleted match');
+  eq(tableAfter.filter(r => r.teamId === 'A')[0].P, 0, 'played count recomputed');
+});
+
+/* ---------------- Standalone matches ---------------- */
+
+function standaloneSetup() {
+  resetStubs();
+  Storage.seedIfNeeded();
+  const admin = Storage.loadUsers()[0];
+  const mk = (id, username, displayName) => ({ id, username, displayName,
+    passwordHash: Storage.hashPassword('x'), role: 'user', active: true, createdAt: '2026-01-01T00:00:00.000Z' });
+  const owner = mk('u_owner', 'owner', 'Owner');
+  const scorer = mk('u_scorer', 'scorer', 'Scorer');
+  const plain = mk('u_plain', 'plain', 'Plain');
+  Storage.saveUsers([admin, owner, scorer, plain]);
+  const m = Storage.createStandaloneMatch(owner,
+    { teamAName: 'Alpha', teamBName: 'Beta', venue: 'Ground 1', date: '2026-01-02', overs: 2, playersPerTeam: 3, ballType: 'red' });
+  return { admin, owner, scorer, plain, m };
+}
+function saScoreBall(settings, matchId, partial) {
+  partial = partial || {};
+  const score = Storage.loadScore(matchId);
+  const inn = score.innings[score.currentInnings];
+  const st = Scoring.replay(cfgOf(inn, settings), inn.balls || []);
+  const b = { batRuns: partial.batRuns || 0, extraType: partial.extraType || null,
+    extraRuns: partial.extraRuns || 0, wicket: partial.wicket || null,
+    bowlerId: partial.nextBowler || st.bowlerId, strikerId: st.strikerId, nonStrikerId: st.nonStrikerId };
+  if (st.pendingBatterEnd === 'striker') b.strikerId = partial.incomingBatter;
+  if (st.pendingBatterEnd === 'nonstriker') b.nonStrikerId = partial.incomingBatter;
+  const r = Scoring.applyBall(st, JSON.parse(JSON.stringify(b)));
+  if (!r.ok) throw new Error('saScoreBall failed: ' + r.error);
+  const ap = Storage.appendBall(matchId, b, 'u_owner');
+  if (!ap.ok) throw new Error('appendBall failed: ' + ap.reason);
+}
+
+test('standalone: create carries teams/settings/owner; context resolves without tournament', () => {
+  const { owner, m } = standaloneSetup();
+  eq(m.tournamentId, null, 'no tournament');
+  eq(Storage.isStandalone(m), true, 'isStandalone');
+  eq(m.standalone.ownerId, 'u_owner', 'creator is owner');
+  eq(m.standalone.teams.length, 2, 'two teams');
+  eq(m.teamAId, m.standalone.teams[0].id, 'teamA wired');
+  eq(m.settings.oversPerInnings, 2, 'overs override stored');
+  eq(m.settings.playersPerTeam, 3, 'players-per-team override stored');
+  eq(m.settings.ballType, 'red', 'ball type stored');
+  const ctx = Storage.resolveMatchContext(m);
+  eq(ctx.tournament, null, 'context tournament null');
+  eq(ctx.isStandalone, true, 'context standalone');
+  eq(ctx.teams.length, 2, 'context teams');
+  eq(ctx.ownerId, 'u_owner', 'context owner');
+  const eff = Settings.effective(Storage.loadSettings(), null, m);
+  eq(eff.oversPerInnings, 2, 'settings resolve Global -> Match');
+  eq(eff.playersPerTeam, 3, 'playersPerTeam from match');
+  eq(eff.squadSize, Settings.DEFAULT_SETTINGS.squadSize, 'other settings inherit global');
+  ok(Storage.loadActivity().some(a => a.action === 'match.createStandalone'), 'creation logged');
+  // Blank overs/playersPerTeam = no override.
+  const m2 = Storage.createStandaloneMatch(owner, { teamAName: 'X', teamBName: 'Y' });
+  eq(m2.settings.oversPerInnings, undefined, 'blank overs = inherit');
+  eq(Settings.effective(Storage.loadSettings(), null, m2).oversPerInnings, 20, 'global overs apply');
+});
+
+test('standalone: permissions — owner full, scorer scores, public views, plain user cannot edit/delete', () => {
+  const { admin, owner, scorer, plain, m } = standaloneSetup();
+  const P = global.Permissions;
+  eq(P.can('match.view', { match: m }, null), true, 'public can view standalone');
+  eq(P.can('match.view', { match: m }, plain), true, 'plain user can view');
+  eq(P.can('match.score', { match: m }, owner), true, 'owner can score');
+  eq(P.can('match.score', { match: m }, scorer), false, 'unassigned scorer cannot score');
+  eq(P.can('match.edit', { match: m }, owner), true, 'owner can edit upcoming');
+  eq(P.can('match.delete', { match: m }, owner), true, 'owner can delete');
+  eq(P.can('match.delete', { match: m }, plain), false, 'plain user cannot delete');
+  eq(P.can('match.edit', { match: m }, plain), false, 'plain user cannot edit');
+  eq(P.can('player.manage', { match: m }, owner), true, 'owner manages players');
+  eq(P.can('match.award', { match: m }, owner), true, 'owner can override MoM');
+  eq(P.can('match.createStandalone', {}, plain), true, 'any logged-in user can create standalone');
+  eq(P.can('match.createStandalone', {}, null), false, 'logged-out cannot create standalone');
+  // Assign scorer -> can score; live edit locks for owner but not admin.
+  const m2 = Storage.getMatch(m.id);
+  m2.scorers = ['u_scorer'];
+  Storage.saveMatch(m2);
+  eq(P.can('match.score', { match: Storage.getMatch(m.id) }, scorer), true, 'assigned scorer can score');
+  const m3 = Storage.getMatch(m.id);
+  m3.status = 'live';
+  Storage.saveMatch(m3);
+  eq(P.can('match.edit', { match: Storage.getMatch(m.id) }, owner), false, 'live edit locked for owner');
+  eq(P.can('match.edit', { match: Storage.getMatch(m.id) }, admin), true, 'admin can edit live');
+  eq(P.can('match.delete', { match: Storage.getMatch(m.id) }, owner), true, 'owner can delete live standalone');
+  eq(P.matchRoleLabel(owner, Storage.getMatch(m.id)), 'Owner (standalone)', 'role label');
+});
+
+test('standalone: full flow — bulk players, setup, score, result + MoM, excluded from tournament stats', () => {
+  const { owner, m } = standaloneSetup();
+  const settings = Settings.effective(Storage.loadSettings(), null, m); // 2 overs, 3 per team
+  const teamA = m.teamAId, teamB = m.teamBId;
+  // Bulk add with cap = playersPerTeam (3): 4 names -> 3 added, 1 overflow.
+  const mm = Storage.getMatch(m.id);
+  const rep = Storage.bulkAddPlayers(mm.standalone, teamA, 'A One, A Two, A Three, A Four', settings.playersPerTeam);
+  eq(rep.added.length, 3, 'bulk add capped at players-per-team');
+  eq(rep.notAdded.length, 1, 'overflow reported');
+  ok(mm.standalone.players.every(p => p.role === 'All-rounder'), 'bulk players are all-rounders');
+  Storage.saveMatch(mm);
+  // One-by-one adds for team B (3 players).
+  ['B One', 'B Two', 'B Three'].forEach(n => {
+    const r = Storage.addStandalonePlayer(m.id, { name: n, teamId: teamB, role: 'Bowler' }, settings.playersPerTeam);
+    ok(r.ok, 'added ' + n);
+  });
+  eq(Storage.addStandalonePlayer(m.id, { name: 'B Four', teamId: teamB }, settings.playersPerTeam).reason,
+    'squad-full', 'cap enforced one-by-one too');
+  const full = Storage.getMatch(m.id);
+  const aIds = full.standalone.players.filter(p => p.teamId === teamA).map(p => p.id);
+  const bIds = full.standalone.players.filter(p => p.teamId === teamB).map(p => p.id);
+  eq(aIds.length, 3, 'team A has 3');
+  eq(bIds.length, 3, 'team B has 3');
+  // Setup: toss + XIs.
+  full.toss = { winnerTeamId: teamA, decision: 'bat' };
+  full.battingFirstTeamId = teamA;
+  full.playingXI = {}; full.playingXI[teamA] = aIds; full.playingXI[teamB] = bIds;
+  full.status = 'live';
+  Storage.saveMatch(full);
+  const score = Storage.newScoreRecord(m.id);
+  score.innings = [{ battingTeamId: teamA, bowlingTeamId: teamB,
+    battingOrder: aIds.slice(), bowlingXI: bIds.slice(),
+    openingStrikerId: aIds[0], openingNonStrikerId: aIds[1], openingBowlerId: bIds[2], target: null, balls: [] }];
+  score.currentInnings = 0; score.status = 'live';
+  Storage.saveScore(score, 'u_owner');
+  // Innings 1: 2 overs. aIds[0] scores 4,1,6,0,2,1 (14) then over 2: dots + wicket.
+  [4, 1, 6, 0, 2, 1].forEach(r => saScoreBall(settings, m.id, { batRuns: r }));
+  saScoreBall(settings, m.id, { batRuns: 0, nextBowler: bIds[1] });
+  saScoreBall(settings, m.id, { wicket: { type: 'bowled', outPlayerId: aIds[1], outEnd: 'striker' }, nextBowler: bIds[1] });
+  saScoreBall(settings, m.id, { batRuns: 2, incomingBatter: aIds[2] });
+  [0, 0, 0].forEach(r => saScoreBall(settings, m.id, { batRuns: r }));
+  let st1 = Scoring.replay(cfgOf(Storage.loadScore(m.id).innings[0], settings), Storage.loadScore(m.id).innings[0].balls);
+  eq(Scoring.summary(st1).inningsEnded, true, 'innings 1 ended (overs)');
+  eq(Scoring.summary(st1).runs, 16, 'Alpha 16');
+  // Innings 2: chase 17 — single off first ball won't do; score 6,6,4,1.
+  const sc = Storage.loadScore(m.id);
+  sc.innings.push({ battingTeamId: teamB, bowlingTeamId: teamA,
+    battingOrder: bIds.slice(), bowlingXI: aIds.slice(),
+    openingStrikerId: bIds[0], openingNonStrikerId: bIds[1], openingBowlerId: aIds[2], target: 17, balls: [] });
+  sc.currentInnings = 1;
+  Storage.saveScore(sc, 'u_owner');
+  [6, 6, 4, 1].forEach(r => saScoreBall(settings, m.id, { batRuns: r }));
+  const finalScore = Storage.loadScore(m.id);
+  const s1 = Scoring.summary(Scoring.replay(cfgOf(finalScore.innings[0], settings), finalScore.innings[0].balls));
+  const s2 = Scoring.summary(Scoring.replay(cfgOf(finalScore.innings[1], settings), finalScore.innings[1].balls));
+  eq(s2.inningsEnded, true, 'target reached');
+  const result = Scoring.computeResult(s1, s2, { team1Id: teamA, team2Id: teamB,
+    team1Name: 'Alpha', team2Name: 'Beta', maxWickets: 2 });
+  eq(result.winnerTeamId, teamB, 'Beta wins the chase');
+  // MoM via Stats with standalone context names.
+  const ctx = Storage.resolveMatchContext(Storage.getMatch(m.id));
+  const playerNames = {}, teamNames = {};
+  ctx.players.forEach(p => { playerNames[p.id] = p.name; });
+  ctx.teams.forEach(t => { teamNames[t.id] = t.name; });
+  const done = Storage.getMatch(m.id);
+  done.result = result; done.status = 'completed';
+  Storage.saveMatch(done);
+  const impact = Stats.computeMatchImpact(done, finalScore, { settings, playerNames, teamNames });
+  ok(impact.mom, 'MoM computed for standalone match');
+  // bIds[1]: 1 wicket (25) + not out (5) + winning bonus (10) = 40,
+  // edging the chase hero bIds[0] (17* off 4 = 37; no SR bonus <10 balls).
+  eq(impact.mom.playerId, bIds[1], 'wicket-taker is MoM on impact points');
+  eq(impact.mom.points, 40, 'MoM points');
+  // Excluded from tournament aggregates: a tournament with no matches of
+  // its own sees no stats from the standalone match.
+  Storage.saveTournaments([{ id: 't1', name: 'Cup', ownerId: 'u_admin', settings: {},
+    teams: [{ id: 'X', name: 'X' }, { id: 'Y', name: 'Y' }], players: [], assignments: [] }]);
+  const tMatches = Storage.loadMatches().filter(x => x.tournamentId === 't1');
+  eq(tMatches.length, 0, 'standalone not in tournament match list');
+  const tStats = Stats.computeTournamentStats(Storage.getTournament('t1'), tMatches, {}, { globalSettings: Storage.loadSettings() });
+  eq(tStats.completedMatches, 0, 'tournament stats unaffected by standalone');
+  const table = Points.computePointsTable(Storage.getTournament('t1').teams, tMatches, settings);
+  ok(table.every(r => r.P === 0), 'points table unaffected by standalone');
+});
+
+test('standalone: delete cascades score + redo; import/export tolerate tournamentId null', () => {
+  const { owner, m } = standaloneSetup();
+  const settings = Settings.effective(Storage.loadSettings(), null, m);
+  const teamA = m.teamAId, teamB = m.teamBId;
+  ['A1', 'A2', 'A3'].forEach(n => Storage.addStandalonePlayer(m.id, { name: n, teamId: teamA }, 3));
+  ['B1', 'B2', 'B3'].forEach(n => Storage.addStandalonePlayer(m.id, { name: n, teamId: teamB }, 3));
+  const full = Storage.getMatch(m.id);
+  const aIds = full.standalone.players.filter(p => p.teamId === teamA).map(p => p.id);
+  const bIds = full.standalone.players.filter(p => p.teamId === teamB).map(p => p.id);
+  full.playingXI = {}; full.playingXI[teamA] = aIds; full.playingXI[teamB] = bIds;
+  full.battingFirstTeamId = teamA; full.status = 'live';
+  Storage.saveMatch(full);
+  const score = Storage.newScoreRecord(m.id);
+  score.innings = [{ battingTeamId: teamA, bowlingTeamId: teamB, battingOrder: aIds.slice(),
+    bowlingXI: bIds.slice(), openingStrikerId: aIds[0], openingNonStrikerId: aIds[1],
+    openingBowlerId: bIds[2], target: null, balls: [] }];
+  score.currentInnings = 0; score.status = 'live';
+  Storage.saveScore(score, 'u_owner');
+  saScoreBall(settings, m.id, { batRuns: 1 });
+  ok(Storage.undoLastBall(m.id, owner).ok, 'undo seeds redo stack');
+  eq(Storage.redoCount(m.id), 1, 'redo present');
+  // Full-dataset export/import round-trip keeps the standalone match.
+  const backup = Storage.exportDataset();
+  eq(Storage.validateDataset(backup).ok, true, 'backup valid');
+  eq(Storage.importDataset(backup).ok, true, 'import ok');
+  ok(Storage.getMatch(m.id), 'standalone survives export/import');
+  eq(Storage.getMatch(m.id).tournamentId, null, 'still standalone after import');
+  // Per-tournament export never includes standalone matches.
+  Storage.saveTournaments([{ id: 't1', name: 'Cup', ownerId: 'u_admin', settings: {}, teams: [], players: [], assignments: [] }]);
+  const tExport = Storage.exportTournament('t1');
+  eq(tExport.matches.length, 0, 'tournament export excludes standalone');
+  // Delete cascades.
+  Storage.deleteMatch(m.id);
+  eq(Storage.getMatch(m.id), null, 'standalone deleted');
+  eq(Storage.loadScore(m.id), null, 'score removed');
+  eq(Storage.redoCount(m.id), 0, 'redo removed');
 });
 
 console.log('\n' + passed + ' passed, ' + failed + ' failed');

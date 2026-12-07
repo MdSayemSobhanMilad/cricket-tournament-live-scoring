@@ -306,5 +306,92 @@ test('settings inheritance: global -> tournament -> match with sources', () => {
   eq(r2.values.playersPerTeam, 9, 'playersPerTeam null inherits squadSize');
 });
 
+/* ---------------- Swap batters ---------------- */
+
+test('swap: exchanges ends; next ball is credited to the new striker', () => {
+  const st = makeState();
+  eq(st.strikerId, 'b1', 'b1 on strike initially');
+  const r = Scoring.applySwap(st, { type: 'swap', at: '2026-01-01T00:00:00.000Z' });
+  ok(r.ok, 'swap ok');
+  eq(st.strikerId, 'b2', 'b2 now on strike');
+  eq(st.nonStrikerId, 'b1', 'b1 at non-striker end');
+  ball(st, { batRuns: 4 });
+  eq(st.batting.b2.runs, 4, 'runs credited to new striker b2');
+  eq(st.batting.b2.balls, 1, 'ball faced credited to b2');
+  eq(st.batting.b1.balls, 0, 'b1 has faced nothing');
+  eq(st.totalRuns, 4, 'team total correct');
+});
+
+test('swap: not a legal ball — over, bowler, partnership, extras untouched', () => {
+  const st = makeState();
+  ball(st, { batRuns: 2 });
+  const before = JSON.stringify({ runs: st.totalRuns, legal: st.legalBalls,
+    over: st.currentOver.legalBalls, part: st.partnership, extras: st.extras,
+    bowlRuns: st.bowling.w11.runs, freeHit: st.freeHitNext });
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap ok');
+  const after = JSON.stringify({ runs: st.totalRuns, legal: st.legalBalls,
+    over: st.currentOver.legalBalls, part: st.partnership, extras: st.extras,
+    bowlRuns: st.bowling.w11.runs, freeHit: st.freeHitNext });
+  eq(after, before, 'swap changed nothing except ends');
+  eq(st.currentOver.descriptions.length, 1, 'swap adds no over description');
+  // A free hit survives a swap (swap is not a delivery).
+  ball(st, { extraType: 'noball', batRuns: 0 });
+  eq(st.freeHitNext, true, 'free hit armed');
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap during free-hit wait ok');
+  eq(st.freeHitNext, true, 'free hit still armed after swap');
+  const bad = ball(st, { wicket: { type: 'bowled', outPlayerId: st.strikerId, outEnd: 'striker' } });
+  eq(bad.ok, false, 'bowled still blocked on the free hit after swap');
+});
+
+test('swap: twice is identity; replay of swap events is exact', () => {
+  const st = makeState();
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap 1');
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap 2');
+  eq(st.strikerId, 'b1', 'double swap restores striker');
+  ball(st, { batRuns: 1 }); // b1 scores, ends swap by runs
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap after ball');
+  eq(st.strikerId, 'b1', 'swap puts b1 back on strike');
+  const replayed = Scoring.replay(st.config, st.balls);
+  eq(replayed.replayErrors.length, 0, 'no replay errors');
+  eq(replayed.strikerId, st.strikerId, 'replayed striker matches');
+  eq(replayed.totalRuns, st.totalRuns, 'replayed total matches');
+  eq(replayed.batting.b1.runs, 1, 'replayed b1 runs');
+  eq(replayed.balls.length, st.balls.length, 'event log length preserved');
+});
+
+test('swap: rejected when innings not in progress or batter pending', () => {
+  const st = makeState();
+  ball(st, { wicket: { type: 'bowled', outPlayerId: 'b1', outEnd: 'striker' } });
+  eq(st.pendingBatterEnd, 'striker', 'new batter pending');
+  const r1 = Scoring.applySwap(st, { type: 'swap' });
+  eq(r1.ok, false, 'swap blocked while batter pending');
+  eq(st.strikerId, null, 'ends unchanged by refused swap');
+  Scoring.setIncomingBatter(st, 'b3');
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap allowed once batter is in');
+  eq(st.strikerId, 'b2', 'b2 on strike after swap');
+  // Innings ended -> swap rejected.
+  const st2 = makeState({ settings: makeSettings({ oversPerInnings: 1, playersPerTeam: 11 }) });
+  dots(st2, 6);
+  eq(st2.inningsEnded, true, 'innings ended');
+  eq(Scoring.applySwap(st2, { type: 'swap' }).ok, false, 'swap blocked after innings end');
+  // No openers set -> rejected.
+  const st3 = Scoring.createState({ battingTeamId: 'A', bowlingTeamId: 'B',
+    battingOrder: ['b1', 'b2'], bowlingXI: ['w1'], openingStrikerId: null,
+    openingNonStrikerId: null, openingBowlerId: 'w1', settings: makeSettings(), target: null, playerNames: {} });
+  eq(Scoring.applySwap(st3, { type: 'swap' }).ok, false, 'swap blocked before openers set');
+});
+
+test('swap: allowed while choosing the next bowler', () => {
+  const st = makeState();
+  dots(st, 6);
+  eq(st.pendingBowler, true, 'bowler change due');
+  const strikerBefore = st.strikerId;
+  ok(Scoring.applySwap(st, { type: 'swap' }).ok, 'swap allowed during bowler selection');
+  ok(st.strikerId !== strikerBefore, 'ends exchanged');
+  ok(Scoring.setBowler(st, 'w10').ok, 'bowler selection still works after swap');
+  ball(st, { batRuns: 3 });
+  eq(st.batting[st.strikerId === 'b1' ? 'b2' : 'b1'].runs >= 0, true, 'ball scored after swap+bowler pick');
+});
+
 console.log('\n' + passed + ' passed, ' + failed + ' failed');
 process.exit(failed ? 1 : 0);

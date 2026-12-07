@@ -61,6 +61,20 @@
     var map = {}; (t.teams || []).forEach(function (x) { map[x.id] = x.name; }); return map;
   }
   function effSettings(t, m) { return Settings.effective(Storage.loadSettings(), t, m || null); }
+  // Match context: tournament matches read teams/players from their
+  // tournament; standalone matches (tournamentId null) carry their own.
+  // tLike() returns the tournament, or a tournament-shaped view of the
+  // standalone data so every existing helper (teamName, playerName,
+  // effSettings, statsCtx, PDF model) works unchanged. Never save a
+  // tLike object — mutate the match (standalone) or real tournament.
+  function ctxOf(m) { return Storage.resolveMatchContext(m); }
+  function tLike(m) {
+    var ctx = ctxOf(m);
+    if (ctx.tournament) return ctx.tournament;
+    return { id: null, name: 'Standalone match', format: 'Custom', visibility: 'public',
+      status: 'ongoing', ownerId: ctx.ownerId, settings: {}, teams: ctx.teams,
+      players: ctx.players, assignments: [], startDate: '', endDate: '' };
+  }
   function statsCtx(t, m) {
     return { settings: effSettings(t, m), playerNames: playerNamesMap(t), teamNames: teamNamesMap(t) };
   }
@@ -126,8 +140,11 @@
       });
   }
   function deleteMatchFlow(t, m, after) {
-    confirmModal('Delete match?',
-      'Delete "' + matchTitle(t, m) + '"? Its score data will be removed and the points table updated. This cannot be undone.',
+    var warning = m.status === 'live'
+      ? 'Delete "' + matchTitle(t, m) + '"? This match is LIVE — its in-progress score will be permanently removed. This cannot be undone.'
+      : 'Delete "' + matchTitle(t, m) + '"? Its score data will be removed' +
+        (Storage.isStandalone(m) ? '.' : ' and the points table updated.') + ' This cannot be undone.';
+    confirmModal('Delete match?', warning,
       'Delete match', function () {
         if (!can('match.delete', { match: m, tournament: t })) return toast('Not allowed.', 'error');
         Storage.deleteMatch(m.id);
@@ -411,6 +428,7 @@
       if (seg[0] === 'tournament' && seg[2] === 'edit') return viewTournamentForm(app, seg[1]);
       if (seg[0] === 'tournament' && seg[1]) return viewTournament(app, seg[1], route.query.tab || 'overview');
       if (seg[0] === 'match' && seg[1] === 'new') return viewMatchForm(app, null, route.query.tournament);
+      if (seg[0] === 'match' && seg[1] === 'new-standalone') return viewStandaloneMatchForm(app);
       if (seg[0] === 'match' && seg[2] === 'edit') return viewMatchForm(app, seg[1]);
       if (seg[0] === 'match' && seg[2] === 'setup') return viewMatchSetup(app, seg[1]);
       if (seg[0] === 'match' && seg[2] === 'score') return viewScoring(app, seg[1]);
@@ -447,7 +465,8 @@
     if (m.result && m.result.mom) {
       resultLine += '<div class="small muted">🏆 MoM: ' + esc(playerName(t, m.result.mom.playerId)) + ' (' + m.result.mom.points + ' pts)</div>';
     }
-    return '<div class="card"><div class="row spread"><strong><a href="#/match/' + m.id + '">' + esc(matchTitle(t, m)) + '</a></strong>' +
+    return '<div class="card"><div class="row spread"><strong><a href="#/match/' + m.id + '">' + esc(matchTitle(t, m)) + '</a>' +
+      (Storage.isStandalone(m) ? ' <span class="badge badge-standalone">Standalone</span>' : '') + '</strong>' +
       (m.status === 'live' ? '<span class="badge badge-live">● LIVE</span>' : statusBadge(m.status)) + '</div>' +
       '<div class="small muted">' + esc(t.name) + (m.label && m.teamAId ? ' · ' + esc(m.label) : '') +
       ' · ' + fmtDate(m.date) + (m.venue ? ' · ' + esc(m.venue) : '') + '</div>' + liveLine + resultLine +
@@ -496,7 +515,9 @@
     var u = user();
     var tournaments = Permissions.visibleTournaments(u, Storage.loadTournaments());
     var tById = {}; tournaments.forEach(function (t) { tById[t.id] = t; });
-    var allMatches = Storage.loadMatches().filter(function (m) { return tById[m.tournamentId]; });
+    // Standalone matches are public and listed alongside tournament ones.
+    var allMatches = Storage.loadMatches().filter(function (m) { return tById[m.tournamentId] || Storage.isStandalone(m); });
+    function cardT(m) { return tById[m.tournamentId] || tLike(m); }
     var live = allMatches.filter(function (m) { return m.status === 'live'; });
     var upcoming = allMatches.filter(function (m) { return m.status === 'upcoming'; }).slice(0, 6);
     var recent = allMatches.filter(function (m) { return m.status === 'completed'; })
@@ -505,9 +526,11 @@
 
     var html = '<h1>Cricket tournaments &amp; live scoring</h1>' +
       '<p class="muted">Watch live matches, browse fixtures and points tables — no account needed. ' +
-      (u ? 'You are logged in as <strong>' + esc(u.displayName) + '</strong>.' : 'Log in to create tournaments and score matches.') + '</p>';
+      (u ? 'You are logged in as <strong>' + esc(u.displayName) + '</strong>.' : 'Log in to create tournaments and score matches.') + '</p>' +
+      (u ? '<div class="row" style="margin-bottom:1rem"><a class="btn btn-primary" href="#/tournament/new">+ New tournament</a>' +
+        '<a class="btn" href="#/match/new-standalone">+ New standalone match</a></div>' : '');
     html += '<h2>🔴 Live now</h2>';
-    html += live.length ? '<div class="grid grid-2">' + live.map(function (m) { return matchCard(tById[m.tournamentId], m); }).join('') + '</div>'
+    html += live.length ? '<div class="grid grid-2">' + live.map(function (m) { return matchCard(cardT(m), m); }).join('') + '</div>'
       : '<div class="empty">No live matches right now. When a scorer starts a match, it appears here and updates in real time.</div>';
     html += '<h2>Tournaments</h2>';
     html += ongoing.length ? '<div class="grid grid-2">' + ongoing.map(tournamentCard).join('') + '</div>'
@@ -515,10 +538,10 @@
         (u ? 'Create the first one to get started.</p><p><a class="btn btn-primary" href="#/tournament/new">+ Create tournament</a></p>'
            : 'Log in as admin to create the first one.</p><p><a class="btn btn-primary" href="#/login">Login</a></p>') + '</div>';
     html += '<h2>Upcoming matches</h2>';
-    html += upcoming.length ? '<div class="grid grid-2">' + upcoming.map(function (m) { return matchCard(tById[m.tournamentId], m); }).join('') + '</div>'
+    html += upcoming.length ? '<div class="grid grid-2">' + upcoming.map(function (m) { return matchCard(cardT(m), m); }).join('') + '</div>'
       : '<div class="empty">No upcoming matches scheduled.</div>';
     html += '<h2>Recent results</h2>';
-    html += recent.length ? '<div class="grid grid-2">' + recent.map(function (m) { return matchCard(tById[m.tournamentId], m); }).join('') + '</div>'
+    html += recent.length ? '<div class="grid grid-2">' + recent.map(function (m) { return matchCard(cardT(m), m); }).join('') + '</div>'
       : '<div class="empty">No completed matches yet.</div>';
     app.innerHTML = html;
     // Live home refresh: re-render if any live score changes
@@ -719,7 +742,7 @@
           (can('match.score', { match: m, tournament: t }) && m.status !== 'completed' ? '<a class="btn btn-sm btn-primary" href="#/match/' + m.id + '/score">Score</a>' : '') +
           (can('match.edit', { match: m, tournament: t }) ? '<a class="btn btn-sm" href="#/match/' + m.id + '/edit">Edit</a>' : '') +
           (can('score.reset', { match: m, tournament: t }) && Storage.loadScore(m.id) ? '<button class="btn btn-sm" data-reset-score="' + m.id + '">Reset score</button>' : '') +
-          (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-sm btn-danger" data-del-match="' + m.id + '">Delete</button>' : '') +
+          (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-sm btn-danger" data-del-match="' + m.id + '">Delete match</button>' : '') +
           '</div></td></tr>';
       });
       html += '</tbody></table></div></div>';
@@ -1141,6 +1164,86 @@
     if (del) del.onclick = function () { deleteTournamentFlow(t); };
   }
 
+  /* ---------- Standalone match form ---------- */
+  // Arrange a one-off match without creating a tournament. The match
+  // carries its own two teams + player pool; setup/scoring/result/MoM/
+  // PDF then work exactly like tournament matches.
+  function viewStandaloneMatchForm(app) {
+    if (!can('match.createStandalone')) {
+      app.innerHTML = '<div class="empty"><h2>Login required</h2><p>Log in to arrange a standalone match.</p><p><a class="btn btn-primary" href="#/login">Login</a></p></div>';
+      return;
+    }
+    var g = Storage.loadSettings();
+    app.innerHTML = '<h1>New standalone match</h1>' +
+      '<p class="muted">A one-off match with its own teams and players — no tournament needed. ' +
+      'You become the match owner; standalone matches are public for spectators.</p>' +
+      '<div class="card"><form id="sa-form"><div class="form-grid">' +
+      '<div><label for="sa-a">Team A name *</label><input type="text" id="sa-a" required placeholder="e.g. Alpha"></div>' +
+      '<div><label for="sa-b">Team B name *</label><input type="text" id="sa-b" required placeholder="e.g. Beta"></div>' +
+      '<div><label for="sa-venue">Venue</label><input type="text" id="sa-venue"></div>' +
+      '<div><label for="sa-date">Date</label><input type="date" id="sa-date"></div>' +
+      '<div><label for="sa-overs">Overs per innings (blank = global default ' + (g.oversPerInnings == null ? 'unlimited' : g.oversPerInnings) + ')</label><input type="number" id="sa-overs" min="1"></div>' +
+      '<div><label for="sa-ppt">Players per team (blank = global default)</label><input type="number" id="sa-ppt" min="2"></div>' +
+      '<div><label for="sa-ball">Ball type</label><select id="sa-ball">' + ['white', 'red', 'pink'].map(function (b) {
+        return '<option' + (g.ballType === b ? ' selected' : '') + '>' + b + '</option>';
+      }).join('') + '</select></div></div>' +
+      '<div class="row" style="margin-top:1rem"><button class="btn btn-primary" type="submit">Create standalone match</button>' +
+      '<a class="btn" href="#/">Cancel</a></div>' +
+      '<p class="small muted">Next: add players for both teams, then toss and playing XIs in setup.</p></form></div>';
+    $('#sa-form').onsubmit = function (e) {
+      e.preventDefault();
+      if (!can('match.createStandalone')) return toast('Not allowed.', 'error');
+      var a = $('#sa-a').value.trim(), b = $('#sa-b').value.trim();
+      if (!a || !b) return toast('Both team names are required.', 'error');
+      if (a.toLowerCase() === b.toLowerCase()) return toast('Team names must differ.', 'error');
+      var m = Storage.createStandaloneMatch(user(), {
+        teamAName: a, teamBName: b, venue: $('#sa-venue').value,
+        date: $('#sa-date').value, overs: $('#sa-overs').value,
+        playersPerTeam: $('#sa-ppt').value, ballType: $('#sa-ball').value
+      });
+      toast('Standalone match created. Add players, then set up the match.');
+      navigate('#/match/' + m.id + '/setup');
+    };
+  }
+
+  function viewStandaloneMatchEdit(app, m) {
+    var t = tLike(m);
+    var teamA = m.standalone.teams.filter(function (x) { return x.id === m.teamAId; })[0] || m.standalone.teams[0];
+    var teamB = m.standalone.teams.filter(function (x) { return x.id === m.teamBId; })[0] || m.standalone.teams[1];
+    app.innerHTML = '<h1>Edit standalone match</h1><div class="card"><form id="sa-edit-form"><div class="form-grid">' +
+      '<div><label for="sae-a">Team A name</label><input type="text" id="sae-a" value="' + esc(teamA.name) + '"></div>' +
+      '<div><label for="sae-b">Team B name</label><input type="text" id="sae-b" value="' + esc(teamB.name) + '"></div>' +
+      '<div><label for="sae-venue">Venue</label><input type="text" id="sae-venue" value="' + esc(m.venue || '') + '"></div>' +
+      '<div><label for="sae-date">Date</label><input type="date" id="sae-date" value="' + esc(m.date || '') + '"></div>' +
+      '<div><label for="sae-overs">Overs override (blank = inherit)</label><input type="number" id="sae-overs" min="1" value="' + (m.settings && m.settings.oversPerInnings != null ? m.settings.oversPerInnings : '') + '"></div></div>' +
+      '<div class="row" style="margin-top:1rem"><button class="btn btn-primary" type="submit">Save match</button>' +
+      '<a class="btn" href="#/match/' + m.id + '">Cancel</a>' +
+      (can('match.delete', { match: m, tournament: t }) ? '<button class="btn btn-danger" type="button" id="sae-delete">Delete match</button>' : '') +
+      '</div></form></div>' +
+      '<div class="card"><h3>Match settings (overrides)</h3><p class="small muted">Match-level overrides: overs, players per team, ball type. Everything else inherits the global defaults.</p><div id="sae-settings"></div></div>';
+    $('#sae-settings').innerHTML = settingsEditorHTML('match', t, m);
+    wireSettingsEditor($('#sae-settings'), 'match', t, m, can('match.edit', { match: m, tournament: t }));
+    $('#sa-edit-form').onsubmit = function (e) {
+      e.preventDefault();
+      if (!can('match.edit', { match: m, tournament: t })) return toast('Not allowed.', 'error');
+      var a = $('#sae-a').value.trim(), b = $('#sae-b').value.trim();
+      if (!a || !b) return toast('Both team names are required.', 'error');
+      if (a.toLowerCase() === b.toLowerCase()) return toast('Team names must differ.', 'error');
+      teamA.name = a; teamB.name = b;
+      m.venue = $('#sae-venue').value.trim(); m.date = $('#sae-date').value;
+      var oversRaw = $('#sae-overs').value;
+      m.settings = m.settings || {};
+      if (oversRaw === '') delete m.settings.oversPerInnings; else m.settings.oversPerInnings = Number(oversRaw);
+      m.overs = oversRaw === '' ? null : Number(oversRaw);
+      Storage.saveMatch(m); Storage.logActivity(user().id, 'match.edit', matchTitle(t, m) + ' (standalone)');
+      toast('Match saved.'); navigate('#/match/' + m.id);
+    };
+    var del = $('#sae-delete');
+    if (del) del.onclick = function () {
+      deleteMatchFlow(t, Storage.getMatch(m.id), function () { navigate('#/dashboard'); render(); });
+    };
+  }
+
   /* ---------- Match form / setup ---------- */
   function viewMatchForm(app, id, presetTournamentId) {
     var m = id ? Storage.getMatch(id) : null;
@@ -1150,6 +1253,7 @@
     if (id && !can('match.edit', { match: m })) {
       app.innerHTML = '<div class="empty"><h2>Not allowed</h2><p>This match is locked (live/completed) or you lack permission. Admins can still edit.</p><p><a href="#/match/' + m.id + '">View scorecard</a></p></div>'; return;
     }
+    if (m && Storage.isStandalone(m)) return viewStandaloneMatchEdit(app, m);
     if (!id && !tournaments.length) {
       app.innerHTML = '<div class="empty"><h2>No tournament available</h2><p>Create a tournament first (you need organizer rights on it).</p><p><a class="btn btn-primary" href="#/tournament/new">Create tournament</a></p></div>'; return;
     }
@@ -1217,13 +1321,16 @@
   function viewMatchSetup(app, id) {
     var m = Storage.getMatch(id);
     if (!m) { app.innerHTML = '<div class="empty"><h2>Match not found</h2></div>'; return; }
-    var t = Storage.getTournament(m.tournamentId);
+    var ctx = ctxOf(m);
+    var t = tLike(m);
     if (!can('match.view', { match: m, tournament: t })) { app.innerHTML = '<div class="empty"><h2>Not found</h2></div>'; return; }
     var canSetup = can('match.setup', { match: m, tournament: t });
     var settings = effSettings(t, m);
     var ppt = settings.playersPerTeam;
     var locked = m.status !== 'upcoming' && !Permissions.isAdmin(user());
-    var html = '<p class="small"><a href="#/match/' + m.id + '">← Scorecard</a> · <a href="#/tournament/' + t.id + '?tab=fixtures">' + esc(t.name) + ' fixtures</a></p>' +
+    var html = '<p class="small"><a href="#/match/' + m.id + '">← Scorecard</a> · ' +
+      (ctx.isStandalone ? '<span class="badge badge-standalone">Standalone match</span>'
+        : '<a href="#/tournament/' + t.id + '?tab=fixtures">' + esc(t.name) + ' fixtures</a>') + '</p>' +
       '<h1>Match setup</h1><p class="muted">' + esc(matchTitle(t, m)) + ' · ' + fmtDate(m.date) + (m.venue ? ' · ' + esc(m.venue) : '') +
       ' · ' + (settings.oversPerInnings == null ? 'Unlimited overs' : settings.oversPerInnings + ' overs') +
       ' · ' + ppt + ' players per team · ' + ballTypeIcon(settings.ballType) + ' ' + esc(settings.ballType) + ' ball</p>';
@@ -1238,6 +1345,9 @@
       app.innerHTML = html; return;
     }
     var editable = canSetup && !locked;
+    // Standalone: Teams & Players management lives here (tournament
+    // matches manage squads in the tournament's Teams & Players tab).
+    if (ctx.isStandalone) html += standaloneTeamsHTML(m, ppt, editable);
     // Toss
     html += '<div class="card"><h2>1 · Toss</h2>';
     if (editable) {
@@ -1258,7 +1368,8 @@
       var squad = (t.players || []).filter(function (p) { return p.teamId === tid; });
       var xi = (m.playingXI && m.playingXI[tid]) || [];
       html += '<h3>' + esc(teamName(t, tid)) + ' <span class="badge">' + xi.length + '/' + ppt + ' selected</span></h3>';
-      if (!squad.length) html += '<div class="empty">No players in this squad. Add players in Teams &amp; Players.</div>';
+      if (!squad.length) html += '<div class="empty">No players in this squad. ' +
+        (ctx.isStandalone ? 'Add players in the Teams &amp; Players card above.' : 'Add players in Teams &amp; Players.') + '</div>';
       else {
         html += '<div class="table-wrap"><table><thead><tr><th>XI</th><th>Player</th><th>Role</th><th>Order</th></tr></thead><tbody>';
         // Selected first (in XI order), then unselected
@@ -1362,7 +1473,7 @@
       Storage.clearRedo(m.id); // manually starting the match diverges from any undone timeline
       Storage.saveScore(score, user().id);
       m.status = 'live'; Storage.saveMatch(m);
-      if (t.status === 'draft') { t.status = 'ongoing'; Storage.saveTournament(t); }
+      if (!ctx.isStandalone && t.status === 'draft') { t.status = 'ongoing'; Storage.saveTournament(t); }
       Storage.logActivity(user().id, 'match.start', matchTitle(t, m));
       toast('Match started. Good luck!'); navigate('#/match/' + m.id + '/score');
     };
@@ -1375,13 +1486,113 @@
       navigate('#/match/' + m.id + '/score'); render();
     };
     wireScorersPanel(app, t, m);
+    if (ctx.isStandalone) wireStandaloneTeams(app, m, ppt, editable);
+  }
+
+  // Standalone Teams & Players card (setup page): rename teams, add
+  // players one-by-one or in bulk (comma/newline, All-rounder default,
+  // capped at players-per-team), remove players.
+  function standaloneTeamsHTML(m, ppt, editable) {
+    var html = '<div class="card"><h2>Teams &amp; players</h2>' +
+      '<p class="small muted">Standalone match squads — up to ' + ppt + ' players per team (players-per-team setting). ' +
+      'Bulk-added players are set as <strong>All-rounder</strong>.</p>';
+    if (editable) {
+      html += '<form id="sa-bulk-form"><div class="form-grid"><div><label for="sa-bulk-team">Team</label><select id="sa-bulk-team">' +
+        m.standalone.teams.map(function (team) { return '<option value="' + team.id + '">' + esc(team.name) + '</option>'; }).join('') +
+        '</select></div></div>' +
+        '<label for="sa-bulk-names">Add multiple players (comma or new line separated)</label>' +
+        '<textarea id="sa-bulk-names" rows="3" placeholder="Rahim, Karim, Jamal&#10;Sakib, Tamim"></textarea>' +
+        '<button class="btn btn-primary" type="submit" style="margin-top:.6rem">Add players</button></form>';
+    }
+    m.standalone.teams.forEach(function (team) {
+      var players = m.standalone.players.filter(function (p) { return p.teamId === team.id; });
+      html += '<h3>' + esc(team.name) + ' <span class="badge">' + players.length + '/' + ppt + '</span></h3>';
+      if (editable) {
+        html += '<form class="sa-rename-form" data-team="' + team.id + '"><div class="row">' +
+          '<input type="text" name="tname" value="' + esc(team.name) + '" style="flex:1">' +
+          '<button class="btn btn-sm" type="submit">Rename team</button></div></form>';
+      }
+      if (!players.length) html += '<div class="empty">No players yet.</div>';
+      else {
+        html += '<div class="table-wrap"><table><thead><tr><th>Player</th><th>Role</th><th class="no-print"></th></tr></thead><tbody>' +
+          players.map(function (p) {
+            return '<tr><td>' + esc(p.name) + '</td><td>' + esc(p.role || 'Player') + '</td>' +
+              '<td class="no-print">' + (editable ? '<button class="btn btn-sm btn-danger" data-sa-del-player="' + p.id + '">Remove</button>' : '') + '</td></tr>';
+          }).join('') + '</tbody></table></div>';
+      }
+      if (editable) {
+        html += '<form class="sa-player-form" data-team="' + team.id + '"><div class="row" style="margin-top:.6rem">' +
+          '<input type="text" name="pname" placeholder="Player name" required style="flex:2">' +
+          '<select name="prole" style="flex:1;width:auto"><option>Batter</option><option>Bowler</option><option>All-rounder</option><option>Wicket-keeper</option><option>Player</option></select>' +
+          '<button class="btn btn-sm btn-primary" type="submit">Add player</button></div></form>';
+      }
+    });
+    return html + '</div>';
+  }
+  function wireStandaloneTeams(app, m, ppt, editable) {
+    if (!editable) return;
+    var bulk = $('#sa-bulk-form', app);
+    if (bulk) bulk.onsubmit = function (e) {
+      e.preventDefault();
+      var mm = Storage.getMatch(m.id);
+      var teamId = $('#sa-bulk-team').value;
+      var report = Storage.bulkAddPlayers(mm.standalone, teamId, $('#sa-bulk-names').value, ppt);
+      if (!report.added.length && !report.notAdded.length && !report.duplicatesSkipped) {
+        return toast('No names found — paste names separated by commas or new lines.', 'error');
+      }
+      if (report.added.length) {
+        Storage.saveMatch(mm);
+        Storage.logActivity(user().id, 'player.bulkAdd', matchTitle(tLike(mm), mm) + ': added ' + report.added.length + ' player(s) (standalone)');
+      }
+      var msg = 'Added ' + report.added.length + ' player' + (report.added.length === 1 ? '' : 's') + '.';
+      if (report.duplicatesSkipped) msg += ' ' + report.duplicatesSkipped + ' duplicate' + (report.duplicatesSkipped === 1 ? '' : 's') + ' skipped.';
+      if (report.notAdded.length) msg += ' ' + report.notAdded.length + ' not added — squad full (max ' + ppt + '): ' + report.notAdded.join(', ') + '.';
+      toast(msg, report.added.length ? undefined : 'error');
+      render();
+    };
+    $all('.sa-player-form', app).forEach(function (form) {
+      form.onsubmit = function (e) {
+        e.preventDefault();
+        var r = Storage.addStandalonePlayer(m.id,
+          { name: form.elements.namedItem('pname').value, teamId: form.getAttribute('data-team'),
+            role: form.elements.namedItem('prole').value }, ppt);
+        if (!r.ok) return toast(r.reason === 'squad-full' ? 'Squad is full (' + ppt + ').' : 'Could not add player.', 'error');
+        Storage.logActivity(user().id, 'player.add', matchTitle(tLike(m), m) + ': ' + r.player.name + ' (standalone)');
+        toast('Player added.'); render();
+      };
+    });
+    $all('.sa-rename-form', app).forEach(function (form) {
+      form.onsubmit = function (e) {
+        e.preventDefault();
+        var mm = Storage.getMatch(m.id);
+        var team = mm.standalone.teams.filter(function (x) { return x.id === form.getAttribute('data-team'); })[0];
+        var name = form.elements.namedItem('tname').value.trim();
+        if (!team || !name) return;
+        team.name = name;
+        Storage.saveMatch(mm);
+        Storage.logActivity(user().id, 'team.rename', 'Standalone team renamed to ' + name);
+        toast('Team renamed.'); render();
+      };
+    });
+    $all('[data-sa-del-player]', app).forEach(function (btn) {
+      btn.onclick = function () {
+        var mm = Storage.getMatch(m.id);
+        var p = mm.standalone.players.filter(function (x) { return x.id === btn.getAttribute('data-sa-del-player'); })[0];
+        if (!p) return;
+        confirmModal('Remove player?', 'Remove "' + p.name + '" from the squad?', 'Remove', function () {
+          mm.standalone.players = mm.standalone.players.filter(function (x) { return x.id !== p.id; });
+          Storage.saveMatch(mm); toast('Player removed.'); render();
+        });
+      };
+    });
   }
 
   function scorersPanelHTML(t, m) {
     var canAssign = can('match.assignScorer', { match: m, tournament: t });
     var users = Storage.loadUsers();
     var html = '<div class="card"><h3>Assigned scorers</h3>';
-    if (!(m.scorers || []).length) html += '<div class="empty">No per-match scorers. Tournament scorers and organizers can still score.</div>';
+    if (!(m.scorers || []).length) html += '<div class="empty">No per-match scorers. ' +
+      (Storage.isStandalone(m) ? 'The match owner and admins can still score.' : 'Tournament scorers and organizers can still score.') + '</div>';
     else {
       html += '<div class="row">' + m.scorers.map(function (uidSel) {
         return '<span class="badge" style="font-size:.85rem;padding:.35rem .6rem">' + esc(userName(uidSel)) +
@@ -1491,11 +1702,14 @@
   function viewMatch(app, id) {
     var m = Storage.getMatch(id);
     if (!m) { app.innerHTML = '<div class="empty"><h2>Match not found</h2></div>'; return; }
-    var t = Storage.getTournament(m.tournamentId);
+    var ctx = ctxOf(m);
+    var t = tLike(m);
     if (!can('match.view', { match: m, tournament: t })) { app.innerHTML = '<div class="empty"><h2>Match not found</h2><p>This tournament is private.</p></div>'; return; }
     var settings = effSettings(t, m);
     var score = Storage.loadScore(m.id);
-    var html = '<p class="small"><a href="#/tournament/' + t.id + '?tab=fixtures">← ' + esc(t.name) + '</a></p>' +
+    var html = '<p class="small">' + (ctx.isStandalone
+      ? '<a href="#/">← Home</a> · <span class="badge badge-standalone">Standalone match</span> · Owner: ' + esc(userName(ctx.ownerId))
+      : '<a href="#/tournament/' + t.id + '?tab=fixtures">← ' + esc(t.name) + '</a>') + '</p>' +
       '<div class="row spread"><h1>' + esc(matchTitle(t, m)) + '</h1>' +
       (m.status === 'live' ? '<span class="badge badge-live">● LIVE</span>' : statusBadge(m.status)) + '</div>' +
       '<p class="muted small">' + (m.label ? esc(m.label) + ' · ' : '') + fmtDate(m.date) + (m.venue ? ' · ' + esc(m.venue) : '') +
@@ -1535,6 +1749,18 @@
       });
       html += '</div></div>';
     }
+    if (ctx.isStandalone) {
+      html += '<div class="card"><h3>Teams &amp; players</h3><div class="grid grid-2">' +
+        m.standalone.teams.map(function (team) {
+          var players = m.standalone.players.filter(function (p) { return p.teamId === team.id; });
+          return '<div><strong>' + esc(team.name) + '</strong> <span class="badge">' + players.length + '</span>' +
+            (players.length ? '<ol>' + players.map(function (p) { return '<li>' + esc(p.name) + ' <span class="muted small">(' + esc(p.role || 'Player') + ')</span></li>'; }).join('') + '</ol>'
+              : '<p class="muted small">No players yet.</p>') + '</div>';
+        }).join('') + '</div>' +
+        (m.status === 'upcoming' && can('match.setup', { match: m, tournament: t })
+          ? '<p class="no-print"><a class="btn btn-sm" href="#/match/' + m.id + '/setup">Manage teams &amp; players</a></p>' : '') +
+        '</div>';
+    }
     html += scorersPanelHTML(t, m);
     app.innerHTML = html;
     $('#btn-pdf').onclick = function () { downloadScorecardPdf(t, m); };
@@ -1543,7 +1769,9 @@
     if (brs) brs.onclick = function () { resetScoreFlow(t, Storage.getMatch(m.id)); };
     var bdm = $('#btn-delete-match');
     if (bdm) bdm.onclick = function () {
-      deleteMatchFlow(t, Storage.getMatch(m.id), function () { navigate('#/tournament/' + t.id + '?tab=fixtures'); render(); });
+      deleteMatchFlow(t, Storage.getMatch(m.id), function () {
+        navigate(ctx.isStandalone ? '#/dashboard' : '#/tournament/' + t.id + '?tab=fixtures'); render();
+      });
     };
     wireScorersPanel(app, t, m);
     wireMoMCard(t, m);
@@ -1568,11 +1796,13 @@
   // too). Buttons are always rendered (disabled at zero) so the layout
   // never shifts under the scorer's thumb.
   function undoRedoHTML(score, matchId, labelPrefix) {
-    var total = Storage.ballCount(score);
+    var total = Storage.ballCount(score);       // balls only (label)
+    var events = Storage.eventCount(score);     // balls + swaps (undo availability)
     var redoN = Storage.redoCount(matchId);
-    var undo = total
-      ? '<button class="btn" type="button" id="btn-undo">↩ ' + (labelPrefix || 'Undo last ball') +
-        ' (' + total + ' ball' + (total === 1 ? '' : 's') + ' scored)</button>'
+    var undo = events
+      ? '<button class="btn" type="button" id="btn-undo">↩ ' +
+        (total ? (labelPrefix || 'Undo last ball') + ' (' + total + ' ball' + (total === 1 ? '' : 's') + ' scored)'
+               : 'Undo swap (0 balls scored)') + '</button>'
       : '<button class="btn" type="button" id="btn-undo" disabled>↩ Undo (no balls yet)</button>';
     var redo = '<button class="btn" type="button" id="btn-redo"' + (redoN ? '' : ' disabled') + '>↪ Redo (' + redoN + ')</button>';
     return undo + redo;
@@ -1594,7 +1824,8 @@
   function viewScoring(app, id) {
     var m = Storage.getMatch(id);
     if (!m) { app.innerHTML = '<div class="empty"><h2>Match not found</h2></div>'; return; }
-    var t = Storage.getTournament(m.tournamentId);
+    var ctx = ctxOf(m);
+    var t = tLike(m);
     if (!can('match.score', { match: m, tournament: t })) {
       app.innerHTML = '<div class="empty"><h2>Scoring not available</h2><p>Only organizers and assigned scorers can score this match. ' +
         'You can watch it live on the scorecard.</p><p><a class="btn btn-primary" href="#/match/' + m.id + '">Watch scorecard</a></p></div>';
@@ -1637,7 +1868,15 @@
       '<div class="ball-chips" style="margin-top:.5rem">' +
       (state.currentOver.descriptions.length ? state.currentOver.descriptions.map(function (d) {
         return '<span class="ball-chip' + (d.indexOf('W') === 0 ? ' wicket' : (d === '4' || d === '6' ? ' boundary' : '')) + '">' + esc(d) + '</span>';
-      }).join('') : '<span class="small muted">This over: —</span>') + '</div></div>';
+      }).join('') : '<span class="small muted">This over: —</span>') + '</div>' +
+      // Swap batters: exchanges striker/non-striker ends immediately.
+      // Available while an innings is in progress with both batters at
+      // the crease (incl. while choosing the next bowler); hidden while
+      // a new-batter pick is pending or the innings has ended.
+      (!s.inningsEnded && state.strikerId && state.nonStrikerId && !state.pendingBatterEnd
+        ? '<div class="row" style="margin-top:.6rem"><button class="btn" type="button" id="btn-swap">⇄ Swap batters</button>' +
+          '<span class="small muted">' + esc(playerName(t, state.nonStrikerId)) + ' would face the next ball</span></div>'
+        : '') + '</div>';
 
     if (s.inningsEnded) {
       if (score.currentInnings === 0) {
@@ -1732,6 +1971,30 @@
         bowlerId: cur.state.bowlerId, strikerId: cur.state.strikerId, nonStrikerId: cur.state.nonStrikerId };
     }
 
+    var bsw = $('#btn-swap');
+    if (bsw) bsw.onclick = function () {
+      if (!can('match.score', { match: Storage.getMatch(m.id), tournament: t })) return toast('Not allowed.', 'error');
+      // Multi-scorer safety, same as ball entry.
+      var fresh = Storage.loadScore(m.id);
+      if (fresh && scoringSession.loadedUpdatedAt && fresh.updatedAt !== scoringSession.loadedUpdatedAt) {
+        toast('Score was updated by ' + userName(fresh.updatedBy) + ' at ' + fmtTime(fresh.updatedAt) + ' — reloading latest.', 'error');
+        scoringSession.loadedUpdatedAt = fresh.updatedAt;
+        scoringSession.pickedBatterId = null; scoringSession.pickedBowlerId = null;
+        render(); return;
+      }
+      var cur = loadScoringState(t, Storage.getMatch(m.id));
+      var v = Scoring.validateSwap(cur.state);
+      if (!v.ok) return toast(v.error, 'error');
+      Storage.appendSwap(m.id, user().id);
+      var after = loadScoringState(t, Storage.getMatch(m.id));
+      Storage.logActivity(user().id, 'match.swap', matchTitle(t, m) + ' · batters swapped');
+      toast('Batters swapped — ' + playerName(t, after.state.strikerId) + ' now on strike');
+      // Refresh without clearing pending picks (e.g. a bowler already
+      // chosen for the next over stays chosen across a swap).
+      var scNow = Storage.loadScore(m.id);
+      scoringSession.loadedUpdatedAt = scNow ? scNow.updatedAt : null;
+      render();
+    };
     $all('[data-runs]', app).forEach(function (btn) {
       btn.onclick = function () { var b = baseBall(); b.batRuns = Number(btn.getAttribute('data-runs')); applyAndSave(b); };
     });
@@ -1776,7 +2039,9 @@
       }
       // Reopened = crossed back into innings 1, cleared a manual end, or
       // removed the ball that had ended the current innings.
-      if (res.inningsReopened || (wasEnded && res.currentInnings === wasInnings)) {
+      if (res.undoneSwap) {
+        toast('Swap undone — ends restored.');
+      } else if (res.inningsReopened || (wasEnded && res.currentInnings === wasInnings)) {
         toast('Innings ' + (res.currentInnings + 1) + ' reopened.');
       } else {
         toast('Last ball undone.');
@@ -1805,6 +2070,7 @@
       Storage.logActivity(user().id, 'match.redo', matchTitle(t, m) + ' · ' + res.ballsRemaining +
         ' ball(s) scored' + (res.matchRestarted ? ' · match restarted' : res.inningsRestored ? ' · innings restored' : ''));
       if (res.matchRestarted) toast('Match restarted — undone balls restored.');
+      else if (res.redoneSwap) toast('Batters swapped again.');
       else if (res.inningsRestored) toast('Innings ' + (res.currentInnings + 1) + ' restored.');
       else toast('Ball redone.');
       refreshAfterSave();
@@ -1994,16 +2260,22 @@
     });
     var allMatches = Storage.loadMatches();
     var scorable = allMatches.filter(function (m) {
-      var t = Storage.getTournament(m.tournamentId);
-      return m.status !== 'completed' && can('match.score', { match: m, tournament: t });
+      return m.status !== 'completed' && can('match.score', { match: m, tournament: tLike(m) });
+    });
+    var myStandalone = allMatches.filter(function (m) {
+      return Storage.isStandalone(m) && m.standalone.ownerId === u.id;
     });
     var html = '<h1>Dashboard</h1><p class="muted">Hello, ' + esc(u.displayName) + ' (' + esc(u.username) + ')' +
       (u.role === 'admin' ? ' · <span class="badge">Admin</span>' : '') + '</p>' +
       '<div class="row"><a class="btn btn-primary" href="#/tournament/new">+ New tournament</a>' +
+      '<a class="btn" href="#/match/new-standalone">+ New standalone match</a>' +
       '<a class="btn" href="#/tournaments">Browse tournaments</a></div>' +
       '<h2>Matches you can score</h2>' +
-      (scorable.length ? '<div class="grid grid-2">' + scorable.map(function (m) { return matchCard(Storage.getTournament(m.tournamentId), m); }).join('') + '</div>'
+      (scorable.length ? '<div class="grid grid-2">' + scorable.map(function (m) { return matchCard(tLike(m), m); }).join('') + '</div>'
         : '<div class="empty">No matches awaiting your scoring. Matches you own or are assigned to appear here.</div>') +
+      '<h2>My standalone matches</h2>' +
+      (myStandalone.length ? '<div class="grid grid-2">' + myStandalone.map(function (m) { return matchCard(tLike(m), m); }).join('') + '</div>'
+        : '<div class="empty">No standalone matches yet. Arrange a one-off match without a tournament.</div>') +
       '<h2>My tournaments</h2>' +
       (mine.length ? '<div class="grid grid-2">' + mine.map(tournamentCard).join('') + '</div>' : '<div class="empty">You have not created a tournament yet.</div>') +
       '<h2>Assigned to me</h2>' +

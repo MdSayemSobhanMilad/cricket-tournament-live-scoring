@@ -7,9 +7,9 @@
 | Project | Cricket Tournament & Live Scoring — static, browser-only web app |
 | Author / Owner | Md Sayem Sobhan Milad |
 | Repository | https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring |
-| Document version | 1.0 |
+| Document version | 1.1 |
 | Date | 7 December 2026 |
-| Application version | v5 (commit `b378d24`) |
+| Application version | v6 (v5 commit `b378d24` + standalone matches, swap batters, prominent Delete match) |
 | Technology | Plain HTML5, CSS3, vanilla JavaScript (ES5-style, UMD modules); no backend, no database server, no frameworks, no build tools, no external/CDN resources |
 | Data storage | Browser `localStorage` (session in `sessionStorage`) |
 
@@ -43,8 +43,9 @@ The system is a fully client-side web application for managing cricket tournamen
 
 - Public, no-login browsing of tournaments, fixtures, points tables, statistics, live and completed scorecards.
 - Authenticated tournament creation and management (teams, players, fixtures, settings).
+- Standalone matches: one-off matches arranged without a tournament, with their own teams and players.
 - Delegation: owners assign co-organizers, scorers, and viewers; per-match scorer assignment.
-- Ball-by-ball live scoring with a complete cricket rules engine, unlimited undo/redo while a match is live, and cross-tab live updates.
+- Ball-by-ball live scoring with a complete cricket rules engine, unlimited undo/redo while a match is live, a swap-batters control, and cross-tab live updates.
 - Points tables with Net Run Rate (NRR), tournament statistics (most runs / most wickets), and automatic Man of the Match calculation.
 - Downloadable PDF scorecards generated in the browser.
 - JSON export/import for backup and device migration; deletion and factory-reset facilities.
@@ -66,20 +67,22 @@ Out of scope: any server component, multi-device real-time synchronization, paym
 | FoW | Fall of Wickets |
 | BBI | Best Bowling in an Innings (e.g. 4/18) |
 | HS | Highest Score (HS* = not out) |
-| Owner | The user who created a tournament |
+| Owner | The user who created a tournament (or a standalone match) |
 | Assignee | A user assigned to a tournament as co-organizer, scorer, or viewer |
+| Standalone match | A one-off match arranged without a tournament; carries its own two teams and player pool |
+| Swap event | A non-ball event-log entry recording that the scorer swapped the striker/non-striker ends |
 
 ### 1.4 References
 
 1. Project repository: https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring
 2. `README.md` in the repository (run instructions, schema, permission matrix).
 3. Source modules: `js/scoring.js`, `js/points.js`, `js/settings.js`, `js/stats.js`, `js/storage.js`, `js/auth.js`, `js/permissions.js`, `js/scrollkeeper.js`, `js/pdf.js`, `js/app.js`.
-4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js` (55 automated tests).
+4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js` (69 automated tests).
 
 ### 1.5 Document Conventions
 
 - Functional requirements are numbered `FR-<AREA>-<NN>`; non-functional requirements `NFR-<AREA>-<NN>`.
-- "Shall" denotes a mandatory requirement. All requirements in Section 3 are implemented in application v5 unless explicitly marked as a limitation in Section 10.
+- "Shall" denotes a mandatory requirement. All requirements in Section 3 are implemented in application v6 unless explicitly marked as a limitation in Section 10.
 - Priority is uniform (all requirements are core to the delivered product); ordering within a subsection is logical, not priority-based.
 
 ---
@@ -167,7 +170,7 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 
 ### 3.3 Settings & Rules Configuration (FR-SET)
 
-- **FR-SET-01** — The system shall support three-level settings inheritance: **Global → Tournament → Match**. Effective values resolve from the most specific level that defines them.
+- **FR-SET-01** — The system shall support three-level settings inheritance: **Global → Tournament → Match**. Effective values resolve from the most specific level that defines them. Standalone matches resolve **Global → Match** (no tournament level).
 - **FR-SET-02** — The Settings UI shall show, for each setting, a source badge indicating which level supplied the effective value (global / tournament / match), and a "Reset to global" action that deletes the override.
 - **FR-SET-03** — Global defaults shall be editable by admins only (Admin → Settings). Tournament overrides shall be editable by owner/co-organizer/admin (Tournament → Settings). Match overrides (overs, players per team, ball type only) shall be editable on the match edit form.
 - **FR-SET-04** — Configurable settings and defaults shall be:
@@ -242,11 +245,11 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 
 ### 3.9 Undo & Redo (FR-UND)
 
-- **FR-UND-01** — While a match is live, the scorer shall be able to undo balls one tap at a time with **no limit**, back to the very start of the match (ball zero). The Undo button shall show how many balls are currently scored.
+- **FR-UND-01** — While a match is live, the scorer shall be able to undo events one tap at a time with **no limit**, back to the very start of the match (event zero). The Undo button shall show how many **balls** are currently scored (swap events are undoable but do not add to the ball count — FR-SWP-04).
 - **FR-UND-02** — Undo shall cross innings boundaries: undoing past innings 2's first ball reopens innings 1 (clearing its ended state) and continues undoing there. Undoing the ball that ended an innings reopens that innings with exact replayed state.
-- **FR-UND-03** — Undoing to zero total balls shall return the match to **upcoming** with toss/playing-XI setup preserved; the scoring page then shows the start-innings step again. Further undo shall report nothing-to-undo.
-- **FR-UND-04** — A **Redo** button shall restore undone balls one at a time, across innings boundaries and from a zero-ball reset (restarting the match live), showing the redo depth.
-- **FR-UND-05** — Scoring a new ball, or manually starting an innings, shall clear the redo stack (history has diverged).
+- **FR-UND-03** — Undoing to zero total events shall return the match to **upcoming** with toss/playing-XI setup preserved; the scoring page then shows the start-innings step again. Further undo shall report nothing-to-undo.
+- **FR-UND-04** — A **Redo** button shall restore undone events one at a time, across innings boundaries and from a zero-event reset (restarting the match live), showing the redo depth.
+- **FR-UND-05** — Scoring a new ball, recording a swap, or manually starting an innings shall clear the redo stack (history has diverged).
 - **FR-UND-06** — Undo and redo shall **lock once the match is completed** (result final) for every role, including the match-winning ball after finalization. Post-completion correction is via Reset score + re-score (FR-DAT-03). The finish screen shall warn that undo/redo lock on completion.
 - **FR-UND-07** — Undo/redo shall enforce scoring permission and the multi-scorer conflict check (FR-SCO-12), persist immediately, and write activity-log entries.
 
@@ -291,19 +294,44 @@ Permission hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public*
 
 - **FR-DAT-01** — Admins shall export the full dataset (all `cricket_*` keys) as a JSON file and import a JSON backup to replace the dataset after validation and confirmation (import logs the user out; they log in with an account from the backup).
 - **FR-DAT-02** — Owners/co-organizers/admins shall export a single tournament (with its matches and scores) as JSON.
-- **FR-DAT-03** — Delete/reset operations: delete tournament (FR-TOR-05); delete match (owner/co-organizer/admin; removes match + score + redo stack); reset score (owner/co-organizer/admin; clears ball-by-ball record, match returns to upcoming, toss/XIs kept, result discarded); factory reset (admin only; typed `RESET` confirmation; erases all `cricket_*` data and reseeds fresh with only the default admin).
+- **FR-DAT-03** — Delete/reset operations: delete tournament (FR-TOR-05); delete match (see FR-DEL; removes match + score + redo stack); reset score (owner/co-organizer/admin; clears ball-by-ball record, match returns to upcoming, toss/XIs kept, result discarded); factory reset (admin only; typed `RESET` confirmation; erases all `cricket_*` data and reseeds fresh with only the default admin).
 - **FR-DAT-04** — All destructive operations shall require confirmation and write activity-log entries.
 - **FR-DAT-05** — On upgrade from the earlier demo-seeded version, the system shall perform a one-time migration clearing seeded demo data (demo tournament, demo users, unedited seeded draft) while preserving user-created/edited data; the migration shall be idempotent (seed-version marker `cricket_meta`).
 
 ### 3.15 Activity Log (FR-LOG)
 
-- **FR-LOG-01** — The system shall log significant actions with timestamp, user, action, and details (creation/editing/deletion of tournaments, matches, players; scoring milestones; undo/redo; MoM overrides; imports; resets), retaining the latest 1000 entries.
+- **FR-LOG-01** — The system shall log significant actions with timestamp, user, action, and details (creation/editing/deletion of tournaments, matches, players, and standalone matches; scoring milestones; undo/redo; batter swaps; MoM overrides; imports; resets), retaining the latest 1000 entries.
 - **FR-LOG-02** — Admins shall view the activity log (Admin → Activity).
 
 ### 3.16 Admin Console (FR-ADM)
 
 - **FR-ADM-01** — Admins shall access: User Management, Global Settings, All Tournaments/Matches (across all users), Activity Log, and Data (export/import/factory reset).
 - **FR-ADM-02** — Admins shall be able to override/assign on any tournament or match and edit live matches' metadata.
+
+### 3.17 Delete Match (FR-DEL)
+
+- **FR-DEL-01** — Every match row in the tournament Fixtures tab shall show a clearly labelled **Delete match** button to users holding `match.delete` permission (owner/co-organizer/admin), in all match states (upcoming, live, completed).
+- **FR-DEL-02** — The match page organizer actions shall include a clearly labelled **Delete match** button under the same permission, including on standalone match pages (owner/admin).
+- **FR-DEL-03** — Deletion shall require a confirmation dialog; for a live match the confirmation shall warn that the in-progress score will be permanently removed.
+- **FR-DEL-04** — Deletion shall cascade: the match record, its score record, and its redo stack are removed; points tables and statistics recompute automatically (they are always derived); an activity-log entry is written. Deleting one match shall not affect other matches or the tournament.
+
+### 3.18 Standalone Matches (FR-STD)
+
+- **FR-STD-01** — Any logged-in user shall be able to arrange a standalone match (route `#/match/new-standalone`, buttons on Home and Dashboard) with: Team A name, Team B name, venue, date, overs (blank = global default), players per team (blank = global default), and ball type. The creator becomes the match owner.
+- **FR-STD-02** — A standalone match shall store `tournamentId: null` and `standalone: {ownerId, teams:[{id,name}×2], players:[{id,name,teamId,role}]}`. A single context resolver (`resolveMatchContext`) shall supply teams/players/owner/settings base for both tournament and standalone matches everywhere match data is read.
+- **FR-STD-03** — The standalone setup page shall provide a Teams & Players card: rename teams; add players one-by-one with a role; bulk-add by comma/newline (All-rounder default, case-insensitive dedupe, capped at effective players-per-team with an exact added/skipped/overflow report); remove players. The standalone match page shall show the Teams & Players section with a manage link while upcoming.
+- **FR-STD-04** — Setup (toss, playing XIs, batting order), live scoring, undo/redo, swap batters, result computation, Man of the Match (including organizer override), and PDF scorecard download shall behave identically to tournament matches. Settings shall resolve Global → Match.
+- **FR-STD-05** — Permissions: the standalone owner has organizer-level control (edit pre-live, setup, score, assign scorers from existing users, MoM override, reset score, delete); assigned scorers may score; admins have full control; the public may view. Standalone matches are always public (no private option). Live-match editing locks for non-admins exactly as for tournament matches.
+- **FR-STD-06** — Standalone matches shall appear on the Home page (live/upcoming/recent, labelled "Standalone") and in the owner's Dashboard ("My standalone matches"); match cards link to `#/match/:id` as usual.
+- **FR-STD-07** — Standalone matches shall be excluded from every tournament's points table and statistics. Full-dataset export/import shall include them and tolerate `tournamentId: null`; per-tournament export shall exclude them. Creation and deletion shall write activity-log entries.
+
+### 3.19 Swap Batters (FR-SWP)
+
+- **FR-SWP-01** — The scoring pad shall provide a **⇄ Swap batters** button near the striker/non-striker display that exchanges the two batters' ends immediately; the other batter faces the next ball. The UI shall confirm with a toast naming the new striker and preserve scroll position.
+- **FR-SWP-02** — A swap shall be recorded in the innings event log as a non-ball swap event `{type:'swap', at}`. It shall not count as a legal ball or a ball faced, and shall not affect the over, bowler figures, partnership, extras, free-hit state, or statistics — only who faces next. Replay shall apply swaps deterministically.
+- **FR-SWP-03** — Swap shall be available only while an innings is in progress with both batters at the crease (including while choosing the next bowler); it shall be refused before openers are set, while a new-batter selection is pending, and after the innings/match ends.
+- **FR-SWP-04** — Undo shall remove the last event (ball or swap): undoing a swap restores the ends without changing the ball count shown on the Undo button. Redo shall restore events in order. The match returns to *upcoming* only when no events (balls or swaps) remain. Scoring a new ball or recording a new swap shall clear the redo stack (divergence), as shall the existing divergence triggers.
+- **FR-SWP-05** — Swap shall require `match.score` permission and the multi-scorer conflict guard (FR-SCO-12), persist immediately, and write an activity-log entry.
 
 ---
 
@@ -325,6 +353,7 @@ The SPA is hash-routed. Principal routes:
 | `#/dashboard` | User dashboard, my tournaments | User |
 | `#/tournament/new` | Create tournament | User |
 | `#/match/new?tournament=ID` | Create match | Co-organizer+ |
+| `#/match/new-standalone` | Create standalone match | User |
 | `#/admin/users\|settings\|activity\|data` | Admin console | Admin |
 
 UI conventions: mobile-first responsive layout; large thumb-friendly scoring buttons; toast notifications for outcomes; confirmation modals for destructive actions (typed confirmation for tournament delete and factory reset); empty states on every list; scroll position preserved across in-place updates.
@@ -348,7 +377,7 @@ None at runtime. Cross-tab communication uses the browser `storage` event within
 |---|---|
 | `cricket_users` | `[{id, username, displayName, passwordHash, role:'admin'\|'user', active, createdAt}]` |
 | `cricket_tournaments` | `[{id, name, format, visibility, status, ownerId, settings, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId,role}], startDate, endDate, createdAt, updatedAt}]` |
-| `cricket_matches` | `[{id, tournamentId, teamAId, teamBId (null=TBD), label, venue, date, overs, status, toss, playingXI, battingFirstTeamId, scorers, settings, result, createdAt, updatedAt}]` |
+| `cricket_matches` | `[{id, tournamentId (null=standalone), teamAId, teamBId (null=TBD), label, venue, date, overs, status, toss, playingXI, battingFirstTeamId, scorers, settings, standalone?:{ownerId, teams, players}, result, createdAt, updatedAt}]` |
 | `cricket_scores_<matchId>` | Score record (Section 5.2) |
 | `cricket_redo_<matchId>` | Redo stack with innings context (Section 5.2) |
 | `cricket_settings` | Global settings defaults |
@@ -358,11 +387,13 @@ None at runtime. Cross-tab communication uses the browser `storage` event within
 
 ### 5.2 Score Record
 
-`{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[ballEvent…]}], currentInnings, status, updatedAt, updatedBy}`. All derived state (score, cards, partnerships, result) is recomputed by replaying `balls` through the scoring engine; the event log is the single source of truth. The redo stack stores undone balls with innings context so redo can restore innings setups exactly; it is cleared on divergence (FR-UND-05), completion, reset, or deletion.
+`{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[event…]}], currentInnings, status, updatedAt, updatedBy}`. All derived state (score, cards, partnerships, result) is recomputed by replaying the event log (`balls`) through the scoring engine; the event log is the single source of truth. The redo stack stores undone events (balls and swaps) with innings context so redo can restore innings setups exactly; it is cleared on divergence (FR-UND-05, FR-SWP-04), completion, reset, or deletion. `ballCount` counts ball events only; `eventCount` counts all events and drives the undo-to-upcoming reset.
 
-### 5.3 Ball Event
+### 5.3 Ball Event & Swap Event
 
-`{batRuns, extraType: null|'wide'|'noball'|'bye'|'legbye'|'overthrow', extraRuns, wicket: null|{type, outPlayerId, outEnd, fielderId}, bowlerId, strikerId, nonStrikerId}` — striker/non-striker snapshot the crease state at ball start, enabling exact replay and undo.
+Ball event: `{batRuns, extraType: null|'wide'|'noball'|'bye'|'legbye'|'overthrow', extraRuns, wicket: null|{type, outPlayerId, outEnd, fielderId}, bowlerId, strikerId, nonStrikerId}` — striker/non-striker snapshot the crease state at ball start, enabling exact replay and undo.
+
+Swap event: `{type:'swap', at}` — recorded by the Swap batters control (FR-SWP); replay exchanges the striker/non-striker ends. It carries no runs and is not a legal ball.
 
 ### 5.4 Data Retention & Integrity
 
@@ -416,7 +447,8 @@ Hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public**. Enforcem
 | Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓ |
 | Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ |
 | Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
-| Score matches (incl. unlimited undo/redo while live) | – | – | ✓ | ✓ | ✓ | ✓ |
+| Create standalone match (becomes owner) | – | ✓* | ✓* | ✓* | ✓* | ✓ |
+| Score matches (incl. unlimited undo/redo + swap batters while live) | – | – | ✓ | ✓ | ✓ | ✓ |
 | Override Man of the Match | – | – | – | ✓ | ✓ | ✓ |
 | Assign co-organizers/scorers/viewers | – | – | – | ✓ | ✓ | ✓ |
 | Delete match / reset a match's score | – | – | – | ✓ | ✓ | ✓ |
@@ -424,7 +456,7 @@ Hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public**. Enforcem
 | Manage users, global settings, activity log, full backup | – | – | – | – | – | ✓ |
 | Factory reset | – | – | – | – | – | ✓ |
 
-\* Any logged-in user can create a tournament and becomes its owner; assignments matter only for working on someone else's tournament. Matches lock once live (admins may still edit metadata); undo/redo lock once the result is final.
+\* Any logged-in user can create a tournament (or a standalone match) and becomes its owner; assignments matter only for working on someone else's tournament. Matches lock once live (admins may still edit metadata); undo/redo lock once the result is final. For standalone matches the creator is Owner in this matrix (organizer-level for that match), assigned scorers are Scorer, and match viewing is public for everyone (FR-STD-05). The Delete match action is surfaced on every Fixtures row and match page for permitted users (FR-DEL).
 
 ---
 
@@ -437,25 +469,27 @@ Hierarchy: **Admin > Owner > Co-organizer > Scorer > Viewer > Public**. Enforcem
 5. All-out occurs at playersPerTeam − 1 wickets (e.g. 7 wickets in an 8-a-side match); retired-hurt batters may return.
 6. Innings end on overs, all-out, or target reached; results are win-by-runs, win-by-wickets, tie, or no-result.
 7. NRR charges an all-out side the full overs quota; no-result matches are excluded from NRR.
-8. Undo/redo are unlimited while live (to ball zero, across innings) and locked after the result is final.
+8. Undo/redo are unlimited while live (to event zero, across innings) and locked after the result is final.
 9. Man of the Match is decided by the impact-points formula in FR-STA-04, with organizer override.
 10. Every ball is saved immediately; the event log is the source of truth and all cards/tables are derived by replay.
+11. Swap batters exchanges ends without counting as a ball; it is an undoable event-log entry (FR-SWP).
+12. Standalone matches are self-contained (own teams/players, Global → Match settings) and never affect tournament points or stats (FR-STD).
 
 ---
 
 ## 9. Verification & Validation
 
-Automated Node test suites (run: `node tests/<suite>.test.js`), 55 tests total, all passing at v5:
+Automated Node test suites (run: `node tests/<suite>.test.js`), 69 tests total, all passing at v6, plus a jsdom UI smoke test of the v6 flows (standalone creation → players → setup → scoring → swap/undo → delete-match prominence and cascades):
 
 | Suite | Tests | Coverage |
 |---|---|---|
-| `tests/scoring.test.js` | 15 | Legal-ball counting, strike rotation, run-out ends, free-hit restrictions, bowler limits, maidens with byes, 8-player all-out, target chase, ties, retired hurt, undo-by-replay, NRR full-quota, bonus points, head-to-head tiebreakers, settings inheritance |
-| `tests/storage.test.js` | 21 | Fresh seed, v1→v2 migration (+ edited-draft preservation, idempotency), factory reset, score reset, delete cascades, unlimited undo (exact per-ball state restoration, zero-ball reset, boundary crossing, completion lock, guards), redo (round-trip, boundary/zero-ball restore, divergence, locks), bulk-add parsing/limits, wicket-keeper bowling eligibility |
+| `tests/scoring.test.js` | 20 | Legal-ball counting, strike rotation, run-out ends, free-hit restrictions, bowler limits, maidens with byes, 8-player all-out, target chase, ties, retired hurt, undo-by-replay, NRR full-quota, bonus points, head-to-head tiebreakers, settings inheritance, swap batters (ends exchange, next-ball credit, non-legal semantics, free-hit survival, double-swap identity, replay exactness, rejection states, bowler-pick interplay) |
+| `tests/storage.test.js` | 30 | Fresh seed, v1→v2 migration (+ edited-draft preservation, idempotency), factory reset, score reset, delete cascades (tournament; live + completed match with points recompute), unlimited undo (exact per-ball state restoration, zero-ball reset, boundary crossing, completion lock, guards), redo (round-trip, boundary/zero-ball restore, divergence, locks), bulk-add parsing/limits, wicket-keeper bowling eligibility, swap undo/redo (ball-count semantics, swap-only reset, divergence), standalone matches (create/context/settings, permissions, full flow to result + MoM, tournament exclusion, delete cascade, export/import) |
 | `tests/stats.test.js` | 7 | MoM points arithmetic and tiers, bowler-beats-batter, tie-breaks, NR/tie handling, tournament aggregates (averages, HS*, BBI, caps) |
 | `tests/scroll.test.js` | 5 | Scroll save/restore round-trip, route-key preservation logic |
 | `tests/pdf.test.js` | 7 | PDF structure and xref offsets, content/footers, multi-page pagination, WinAnsi sanitization, model assembly, filenames |
 
-Acceptance criteria (all met at v5): a scorer can run a full match end-to-end (setup → score → result → points/stats/MoM → PDF) on a phone browser offline; a refresh mid-match restores exact state; a public tab shows live updates; undo/redo behave per FR-UND; generated PDFs open in standard readers (`pdfinfo`-validated).
+Acceptance criteria (all met at v6): a scorer can run a full match end-to-end (setup → score → result → points/stats/MoM → PDF) on a phone browser offline, in a tournament or as a standalone match; a refresh mid-match restores exact state; a public tab shows live updates; undo/redo/swap behave per FR-UND/FR-SWP; Delete match is findable on every Fixtures row and match page (FR-DEL); generated PDFs open in standard readers (`pdfinfo`-validated).
 
 ---
 

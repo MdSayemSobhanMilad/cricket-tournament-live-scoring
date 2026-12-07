@@ -50,6 +50,7 @@ h3 { font-size: 1rem; margin: .9rem 0 .4rem; }
 .badge-src-global { background: #e8eef3; } .badge-src-tournament { background: #d9f0e2; }
 .badge-src-match { background: #f3e8cf; } .badge-src-default { background: #eee; color: #777; }
 .badge-freehit { background: var(--accent); color: #3a2a00; }
+.badge-standalone { background: #e6f0fa; color: #1c4e80; }
 
 /* Buttons */
 .btn { display: inline-block; border: 1px solid var(--line); background: #fff; color: var(--ink);

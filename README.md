@@ -45,7 +45,9 @@ so create scorer/organizer accounts there as needed.
 Visitors land on the public home page — there is no login wall. Anyone can
 browse ongoing tournaments, fixtures, points tables, player lists, live
 matches (scorecard updates in real time while a scorer works in another tab
-of the same browser), and completed scorecards. Write actions are hidden for
+of the same browser), and completed scorecards. Standalone matches (one-off
+matches arranged without a tournament) are public too and appear on the
+home page labelled "Standalone". Write actions are hidden for
 visitors; a **Login** button is in the header.
 
 ## What each role can do
@@ -59,6 +61,7 @@ Every button is gated by the central `can(action, resource)` helper in
 | View public tournament/match | ✓ | ✓ | ✓ | ✓ | ✓ | ✓ |
 | View private tournament | – | ✓ (assigned) | ✓ | ✓ | ✓ | ✓ |
 | Create tournament (becomes owner) | – | – | ✓* | ✓* | ✓* | ✓ |
+| Create standalone match (becomes owner) | – | ✓* | ✓* | ✓* | ✓* | ✓ |
 | Edit tournament / settings / teams / players / fixtures | – | – | – | ✓ | ✓ | ✓ |
 | Create / edit matches (pre-live) | – | – | – | ✓ | ✓ | ✓ |
 | Score matches (incl. unlimited undo/redo while live) | – | – | ✓ | ✓ | ✓ | ✓ |
@@ -77,6 +80,12 @@ assignees, and admins. Matches lock once live (admins can still edit;
 scoring corrections use Undo/Redo while live — both lock once the result is
 final, after which Reset score is the correction path).
 
+**Standalone matches** (no tournament) follow the same matrix with the
+match creator as Owner: the owner edits/sets up/scores/assigns scorers/
+overrides MoM/deletes, assigned scorers score, admins have full control,
+and everyone (including public visitors) can watch — standalone matches
+are always public. See "Standalone matches" below.
+
 ## Deleting & resetting
 
 Everything destructive asks for confirmation first and writes an
@@ -87,9 +96,15 @@ activity-log entry:
   tournament form). You must type the tournament's name to confirm. Deleting
   permanently removes the tournament, **all its matches, and all their
   scores**. Export the tournament JSON first if you might need it.
-- **Delete match** (owner/co-organizer/admin) — Fixtures tab or the match
-  page. Removes the match and its score; the points table updates
-  automatically.
+- **Delete match** (owner/co-organizer/admin; standalone: match owner/admin) —
+  a clearly labelled **Delete match** button appears on **every row of the
+  tournament Fixtures tab** (upcoming, live, and completed matches alike)
+  and in the organizer actions on the match page (standalone match pages
+  included). It always asks for confirmation first — deleting a **live**
+  match warns that its in-progress score will be permanently removed.
+  Deleting removes the match, its score record, and its redo stack; the
+  points table and stats recompute automatically, and an activity-log
+  entry is written.
 - **Reset score** (owner/co-organizer/admin) — Fixtures tab, match page, or
   scoring page. Clears the ball-by-ball record and returns the match to
   *upcoming* (toss and playing XIs are kept; any result is discarded), so
@@ -99,6 +114,32 @@ activity-log entry:
   `RESET` to confirm: every user, tournament, match, and score in this
   browser is erased and the app reseeds fresh with only the default admin
   account. This is the guaranteed path to a completely clean page.
+
+## Standalone matches (no tournament needed)
+
+Arrange a one-off match without creating a tournament: **+ New standalone
+match** on the Home page or Dashboard (any logged-in user). Enter the two
+team names, venue, date, overs and players-per-team (blank = global
+defaults), and ball type. You become the match owner.
+
+- The match carries its own two teams and player pool. On the **Setup**
+  page, a **Teams & Players** card lets you rename teams, add players one
+  by one (with roles) or **in bulk** (comma/newline names, added as
+  All-rounder, capped at players-per-team), and remove players. The match
+  page shows the same Teams & Players section.
+- Toss, playing XIs, batting order, live scoring, undo/redo, swap batters,
+  result, Man of the Match, and PDF scorecard all work exactly like
+  tournament matches. Settings resolve **Global → Match** (no tournament
+  level).
+- Assign scorers from existing users on the match/setup page, exactly like
+  tournament matches. Standalone matches are **public** — they appear on
+  the Home page (labelled "Standalone") and in your Dashboard under
+  **My standalone matches**. There is no private option for standalone
+  matches.
+- Standalone matches never enter any tournament's points table or stats.
+  Full-dataset export/import includes them; per-tournament export does not.
+  **Delete match** on the match page removes a standalone match with its
+  score (owner/admin, confirmation required).
 
 ## Scoring a match (end-to-end)
 
@@ -137,6 +178,19 @@ activity-log entry:
    is saved immediately — refresh mid-match and you resume exactly. The
    scoring page keeps your place: ball entry, undo/redo, and live
    refreshes never scroll the view away from the pad.
+   **Swap batters**: the **⇄ Swap batters** button (next to the
+   striker/non-striker display) exchanges the two batters' ends
+   immediately — the other batter faces the next ball. Use it when the
+   batters crossed incorrectly or the scorer tapped the wrong end. A swap
+   is recorded in the innings event log (it is not a ball: the over,
+   bowler, partnership, and stats are unaffected), so **Undo** removes it
+   like any other event (ends restored, ball count unchanged) and
+   **Redo** reapplies it; scoring a new ball or swapping again clears the
+   redo stack. Swap is available while an innings is in progress with
+   both batters at the crease — including while choosing the next bowler —
+   but not while a new-batter pick is pending or after the innings ends.
+   The multi-scorer conflict guard applies to swaps exactly like ball
+   entry, and each swap is activity-logged.
 5. Innings end automatically (overs / all-out / target). At the break, set
    the chasing batting order and start innings 2. On completion the result
    (win by runs/wickets, tie, or no-result) is computed and the points table
@@ -234,15 +288,16 @@ matches between the tied teams).
 |---|---|
 | `cricket_users` | `[{id, username, displayName, passwordHash, role:'admin'\|'user', active, createdAt}]` |
 | `cricket_tournaments` | `[{id, name, format, visibility, status:'draft'\|'ongoing'\|'completed'\|'archived', ownerId, settings:{overrides}, teams:[{id,name}], players:[{id,name,teamId,role}], assignments:[{userId, role}], startDate, endDate, createdAt, updatedAt}]` |
-| `cricket_matches` | `[{id, tournamentId, teamAId, teamBId (null = TBD), label, venue, date, overs, status:'upcoming'\|'live'\|'completed', toss:{winnerTeamId, decision}, playingXI:{teamId:[playerIds]}, battingFirstTeamId, scorers:[userIds], settings:{overrides}, result, createdAt, updatedAt}]` |
-| `cricket_scores_<matchId>` | `{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[ballEvent…]}], currentInnings, status, updatedAt, updatedBy}` — derived state is recomputed by replaying `balls` through the engine |
-| `cricket_redo_<matchId>` | Undo/redo stack for a live match: undone balls with innings context (cleared when a new ball is scored, an innings is started manually, the match completes, or the score is reset/deleted) |
+| `cricket_matches` | `[{id, tournamentId (null = standalone), teamAId, teamBId (null = TBD), label, venue, date, overs, status:'upcoming'\|'live'\|'completed', toss:{winnerTeamId, decision}, playingXI:{teamId:[playerIds]}, battingFirstTeamId, scorers:[userIds], settings:{overrides}, standalone?:{ownerId, teams:[{id,name}], players:[{id,name,teamId,role}]}, result, createdAt, updatedAt}]` |
+| `cricket_scores_<matchId>` | `{matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder, bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId, target, balls:[event…]}], currentInnings, status, updatedAt, updatedBy}` — derived state is recomputed by replaying the event log (`balls`) through the engine; events are ball events plus swap events (below) |
+| `cricket_redo_<matchId>` | Undo/redo stack for a live match: undone events (balls and swaps) with innings context (cleared when a new ball or swap is recorded, an innings is started manually, the match completes, or the score is reset/deleted) |
 | `cricket_settings` | Global defaults object (see `js/settings.js`) |
 | `cricket_activity_log` | `[{id, at, userId, action, details}]` (latest 1000) |
 | `cricket_meta` | `{seedVersion, seededAt?, migratedAt?}` — seed generation marker (v2 = fresh start; drives the one-time demo-data cleanup on upgrade) |
 | `cricket_session` (sessionStorage) | `{userId}` |
 
 Ball event: `{batRuns, extraType: null|'wide'|'noball'|'bye'|'legbye'|'overthrow', extraRuns, wicket: null|{type, outPlayerId, outEnd, fielderId}, bowlerId, strikerId, nonStrikerId}`.
+Swap event (Swap batters button): `{type:'swap', at}` — exchanges striker/non-striker ends on replay; not a legal ball. `ballCount` counts balls only; undo resets the match to *upcoming* only when no events (balls or swaps) remain.
 
 ## File structure
 
@@ -253,7 +308,7 @@ js/scoring.js               Pure scoring engine (no DOM; Node-testable via UMD)
 js/points.js                Points table + NRR (pure, Node-testable)
 js/settings.js              Settings inheritance Global → Tournament → Match
 js/stats.js                 Man of the Match impact points + tournament stats (pure, Node-testable)
-js/storage.js               localStorage schema, seed data, export/import, undo/redo, bulk add
+js/storage.js               localStorage schema, seed data, export/import, undo/redo, bulk add, standalone matches, swap events
 js/auth.js                  Login/logout, session, admin user management
 js/permissions.js           Central can(action, resource) + permission matrix
 js/scrollkeeper.js          Scroll preservation across re-renders (pure helper, Node-testable)
@@ -270,7 +325,7 @@ README.md                   This file
 Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|points|stats|teams|settings|assignments` ·
 `#/match/:id` public scorecard · `#/match/:id/score` scoring · `#/match/:id/setup` ·
 `#/login` · `#/dashboard` · `#/tournament/new` · `#/match/new?tournament=ID` ·
-`#/admin/users|settings|activity|data`.
+`#/match/new-standalone` · `#/admin/users|settings|activity|data`.
 
 ## Tests
 
@@ -287,8 +342,15 @@ strike-rate and economy tiers, hauls, fielding, winning bonus), MoM
 selection and tie-breaks, and tournament aggregates (averages with
 not-outs, HS*, BBI, Orange/Purple Cap leaders). Storage tests additionally
 cover the undo/redo round-trip across innings boundaries, redo divergence
-and completion locks, bulk-add parsing and squad limits, and wicket-keeper
-bowling eligibility. Scroll tests cover the save/restore helper that keeps
+and completion locks, bulk-add parsing and squad limits, wicket-keeper
+bowling eligibility, swap-event undo/redo (ball-count semantics, swap-only
+reset to upcoming, divergence), delete-match cascades for live and
+completed matches, and the standalone-match flow (creation, permissions,
+bulk players, scoring to a result with MoM, exclusion from tournament
+points/stats, delete cascade, export/import tolerance). Scoring tests
+cover swap-batters (ends exchange, next-ball credit, non-legal-ball
+semantics, free-hit survival, double-swap identity, replay exactness,
+rejection states). Scroll tests cover the save/restore helper that keeps
 the scorer's place across re-renders. PDF tests verify the generated
 file structure (header/EOF, xref offsets pointing at each object),
 scorecard content and footers, multi-page pagination, WinAnsi

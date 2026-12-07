@@ -30,6 +30,14 @@
  * data.export/import    –       –       –       –       –      ✓    (full dataset)
  * data.reset            –       –       –       –       –      ✓    (factory reset to fresh seed; type RESET)
  *
+ * STANDALONE MATCHES (no tournament; match.standalone carries teams/players):
+ * any logged-in user may create one ('match.createStandalone') and becomes
+ * its owner. Standalone matches are public (match.view for everyone).
+ * Owner = organizer-level for that match (edit pre-live, setup, score,
+ * assign scorers, MoM override, delete, reset score); assigned scorers
+ * score; admin has full control. match.edit locks once live (admin only),
+ * exactly like tournament matches.
+ *
  * Resource shapes:
  *   can('tournament.create')                       -> logged-in check
  *   can('tournament.edit', { tournament })         -> tournament-scoped
@@ -64,19 +72,36 @@
     return tournamentRole(user, tournament) === 'scorer';
   }
 
+  function isStandaloneMatch(match) {
+    return !!match && !match.tournamentId && !!match.standalone;
+  }
+  // Role of a user for a standalone match: 'admin'|'owner'|'scorer'|null
+  function standaloneRole(user, match) {
+    if (!isStandaloneMatch(match)) return null;
+    if (isAdmin(user)) return 'admin';
+    if (!user) return null;
+    if (match.standalone.ownerId === user.id) return 'owner';
+    if ((match.scorers || []).indexOf(user.id) !== -1) return 'scorer';
+    return null;
+  }
+
   function can(action, resource, user) {
     if (user === undefined) user = global.Auth ? global.Auth.currentUser() : null;
     resource = resource || {};
     var tournament = resource.tournament || null;
     var match = resource.match || null;
     if (match && !tournament && global.Storage) tournament = global.Storage.getTournament(match.tournamentId);
-    var role = tournament ? tournamentRole(user, tournament) : null;
+    var role = tournament ? tournamentRole(user, tournament)
+      : (match ? standaloneRole(user, match) : null);
     var organizer = role === 'admin' || role === 'owner' || role === 'co-organizer';
 
     switch (action) {
       case 'tournament.view': return canViewTournament(user, tournament);
-      case 'match.view': return tournament ? canViewTournament(user, tournament) : false;
+      case 'match.view':
+        if (isStandaloneMatch(match)) return true; // standalone matches are public
+        return tournament ? canViewTournament(user, tournament) : false;
       case 'tournament.create': return !!user && user.active;
+      case 'match.createStandalone': return !!user && user.active;
       case 'tournament.edit':
       case 'tournament.settings':
       case 'team.manage':
@@ -138,7 +163,19 @@
     return user ? 'Public viewer' : 'Visitor';
   }
 
+  function matchRoleLabel(user, match, tournament) {
+    if (isStandaloneMatch(match)) {
+      var sr = standaloneRole(user, match);
+      if (sr === 'admin') return 'Admin';
+      if (sr === 'owner') return 'Owner (standalone)';
+      if (sr === 'scorer') return 'Scorer';
+      return user ? 'Public viewer' : 'Visitor';
+    }
+    return roleLabel(user, tournament);
+  }
+
   global.Permissions = { can: can, isAdmin: isAdmin, tournamentRole: tournamentRole,
     canViewTournament: canViewTournament, isMatchScorer: isMatchScorer,
-    visibleTournaments: visibleTournaments, roleLabel: roleLabel };
+    isStandaloneMatch: isStandaloneMatch, standaloneRole: standaloneRole,
+    visibleTournaments: visibleTournaments, roleLabel: roleLabel, matchRoleLabel: matchRoleLabel };
 })(typeof window !== 'undefined' ? window : globalThis);

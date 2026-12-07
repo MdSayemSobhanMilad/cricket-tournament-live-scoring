@@ -103,7 +103,9 @@
 
     var totalBalls = 0;
     ((score && score.innings) || []).forEach(function (inn) {
-      totalBalls += (inn.balls || []).length;
+      // Swap events are not balls bowled — they must not make a
+      // ball-less match look played for MoM purposes.
+      totalBalls += (inn.balls || []).filter(function (x) { return !Scoring.isSwapEvent(x); }).length;
       var st = inningsState(match, inn, settings, playerNames);
 
       // Batting points

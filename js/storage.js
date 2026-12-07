@@ -9,12 +9,17 @@
  *                          players:[{id,name,teamId,role}],
  *                          assignments:[{userId, role:'co-organizer'|'scorer'|'viewer'}],
  *                          startDate, endDate, createdAt, updatedAt}]
- *   cricket_matches      [{id, tournamentId, teamAId, teamBId (null = TBD), label?,
+ *   cricket_matches      [{id, tournamentId (null = standalone), teamAId, teamBId (null = TBD), label?,
  *                          venue, date, overs (override or null),
  *                          status:'upcoming'|'live'|'completed',
  *                          toss:{winnerTeamId, decision}, playingXI:{teamId:[playerIds]},
  *                          battingFirstTeamId, scorers:[userIds], settings:{...overrides},
+ *                          standalone?:{ownerId, teams:[{id,name}], players:[{id,name,teamId,role}]},
  *                          result:{...}|null, createdAt, updatedAt}]
+ *                        Standalone matches (tournamentId null) carry their own
+ *                        two teams + player pool in `standalone`; the creator is
+ *                        the owner. resolveMatchContext() unifies tournament and
+ *                        standalone reads.
  *   cricket_scores_<matchId>
  *                        {matchId, innings:[{battingTeamId, bowlingTeamId, battingOrder,
  *                          bowlingXI, openingStrikerId, openingNonStrikerId, openingBowlerId,
@@ -22,6 +27,10 @@
  *                         currentInnings, status, updatedAt, updatedBy}
  *                        Derived innings state is recomputed by replaying balls
  *                        through Scoring.replay() — never stored redundantly.
+ *                        The balls array is an EVENT log: ball events plus
+ *                        non-ball swap events {type:'swap', at} (see scoring.js).
+ *                        ballCount() counts balls only; eventCount() counts all
+ *                        events (undo-to-zero keys off events).
  *   cricket_redo_<matchId>
  *                        {matchId, stack:[redoEntry...], updatedAt} — balls
  *                        removed by Undo, restorable by Redo while the match
@@ -134,7 +143,17 @@
     return m;
   }
 
+  function isSwapEv(ev) { return !!ev && ev.type === 'swap'; }
+  // Balls only (swap events excluded) — drives the "N balls scored" label.
   function ballCount(score) {
+    if (!score || !score.innings) return 0;
+    return score.innings.reduce(function (n, inn) {
+      return n + (inn.balls || []).filter(function (b) { return !isSwapEv(b); }).length;
+    }, 0);
+  }
+  // All events (balls + swaps) — undo resets to 'upcoming' only when no
+  // events remain at all.
+  function eventCount(score) {
     if (!score || !score.innings) return 0;
     return score.innings.reduce(function (n, inn) { return n + ((inn.balls || []).length); }, 0);
   }
@@ -184,6 +203,19 @@
     clearRedo(matchId);
     saveScore(score, userId);
     return { ok: true, ballsRemaining: ballCount(score) };
+  }
+
+  // Append a swap-batters event to the current innings and persist.
+  // Like a new ball, a swap diverges from any undone timeline, so the
+  // redo stack is cleared. The caller (UI) validates via
+  // Scoring.validateSwap on the derived state before calling.
+  function appendSwap(matchId, userId) {
+    var score = loadScore(matchId);
+    if (!score || !score.innings || !score.innings.length) return { ok: false, reason: 'no-score' };
+    score.innings[score.currentInnings].balls.push({ type: 'swap', at: nowISO() });
+    clearRedo(matchId);
+    saveScore(score, userId);
+    return { ok: true, ballsRemaining: ballCount(score), eventsRemaining: eventCount(score) };
   }
 
   /*
@@ -240,7 +272,66 @@
     if (match.status !== 'live') { match.status = 'live'; match.result = null; saveMatch(match); }
     return { ok: true, ballsRemaining: ballCount(score), redoRemaining: stack.length,
       inningsRestored: inningsRestored, matchRestarted: matchRestarted,
-      currentInnings: score.currentInnings };
+      currentInnings: score.currentInnings,
+      redoneSwap: entry.kind === 'ball' && isSwapEv(entry.ball) };
+  }
+
+  /* ---------------- Standalone matches ----------------
+   * A standalone match has tournamentId null and carries its own two
+   * teams + player pool: match.standalone = {ownerId, teams:[{id,name}],
+   * players:[{id,name,teamId,role}]}. The creator is the owner (full
+   * control, incl. delete and scorer assignment); standalone matches
+   * are public. Settings resolve Global -> Match (no tournament level).
+   * resolveMatchContext() is the single read path unifying tournament
+   * and standalone matches.
+   */
+  function isStandalone(m) { return !!m && !m.tournamentId && !!m.standalone; }
+  function resolveMatchContext(match) {
+    if (!match) return { tournament: null, teams: [], players: [], ownerId: null, isStandalone: false };
+    if (isStandalone(match)) {
+      return { tournament: null, teams: match.standalone.teams || [],
+        players: match.standalone.players || [], ownerId: match.standalone.ownerId || null,
+        isStandalone: true };
+    }
+    var t = getTournament(match.tournamentId);
+    return { tournament: t, teams: t ? (t.teams || []) : [], players: t ? (t.players || []) : [],
+      ownerId: t ? t.ownerId : null, isStandalone: false };
+  }
+  // data: {teamAName, teamBName, venue, date, overs, playersPerTeam, ballType}
+  // Blank overs/playersPerTeam = no match override (global defaults apply).
+  function createStandaloneMatch(user, data) {
+    data = data || {};
+    var teamA = { id: uid('team'), name: String(data.teamAName || '').trim() || 'Team A' };
+    var teamB = { id: uid('team'), name: String(data.teamBName || '').trim() || 'Team B' };
+    var settings = {};
+    if (data.overs != null && data.overs !== '') settings.oversPerInnings = Number(data.overs);
+    if (data.playersPerTeam != null && data.playersPerTeam !== '') settings.playersPerTeam = Number(data.playersPerTeam);
+    if (data.ballType) settings.ballType = data.ballType;
+    var m = { id: uid('m'), tournamentId: null, teamAId: teamA.id, teamBId: teamB.id,
+      label: 'Standalone match', venue: String(data.venue || '').trim(), date: data.date || '',
+      overs: settings.oversPerInnings == null ? null : settings.oversPerInnings,
+      status: 'upcoming', toss: { winnerTeamId: null, decision: null }, playingXI: {},
+      battingFirstTeamId: null, scorers: [], settings: settings,
+      standalone: { ownerId: user ? user.id : null, teams: [teamA, teamB], players: [] },
+      result: null, createdAt: nowISO(), updatedAt: nowISO() };
+    saveMatch(m);
+    logActivity(user ? user.id : null, 'match.createStandalone', teamA.name + ' vs ' + teamB.name);
+    return m;
+  }
+  // Add one player to a standalone match's pool. cap = max players per
+  // team (effective playersPerTeam). Mutates + saves the match.
+  function addStandalonePlayer(matchId, data, cap) {
+    var m = getMatch(matchId);
+    if (!m || !isStandalone(m)) return { ok: false, reason: 'not-standalone' };
+    var name = String((data && data.name) || '').trim();
+    if (!name) return { ok: false, reason: 'name-required' };
+    var teamId = data.teamId;
+    var count = m.standalone.players.filter(function (p) { return p.teamId === teamId; }).length;
+    if (cap != null && count >= cap) return { ok: false, reason: 'squad-full' };
+    var player = { id: uid('p'), name: name, teamId: teamId, role: data.role || 'All-rounder' };
+    m.standalone.players.push(player);
+    saveMatch(m);
+    return { ok: true, player: player };
   }
 
   /* ---------------- Bulk player add ----------------
@@ -249,7 +340,9 @@
    * bulkAddPlayers(tournament, teamId, text, squadSize): adds parsed
    * names as 'All-rounder' players up to the squad limit. Names already
    * in the team are skipped and counted as duplicates. Mutates
-   * tournament.players; the caller saves. Returns a report:
+   * tournament.players; the caller saves. Works unchanged for
+   * standalone matches by passing match.standalone (same {players}
+   * shape) with the effective players-per-team as the cap. Returns a report:
    * {added:[names], duplicatesSkipped, existingSkipped, notAdded:[names]}
    */
   function parseBulkNames(text) {
@@ -286,11 +379,12 @@
 
   /*
    * undoLastBall(matchId, user, expectedUpdatedAt?) — unlimited undo while
-   * the match is live. Removes exactly one ball event per call, crossing
-   * innings boundaries (an emptied innings 2 is dropped and innings 1
-   * reopens) and all the way back to ball zero, where the match returns
-   * to 'upcoming' with toss/XI setup preserved. Derived state is always
-   * recomputed by replay, so undoing restores the exact prior state.
+   * the match is live. Removes exactly one EVENT per call (a ball or a
+   * swap-batters event), crossing innings boundaries (an emptied innings 2
+   * is dropped and innings 1 reopens) and all the way back to event zero,
+   * where the match returns to 'upcoming' with toss/XI setup preserved.
+   * ballsRemaining counts balls only (swaps excluded). Derived state is
+   * always recomputed by replay, so undoing restores the exact prior state.
    *
    * Locked once the result is final: a completed match returns
    * {ok:false, reason:'match-completed'} — Reset score is the correction
@@ -345,23 +439,26 @@
     if (!changed) return { ok: false, reason: 'nothing-to-undo' };
 
     var remaining = ballCount(score);
-    if (remaining === 0) {
-      // Back to ball zero: pre-start state. Setup (toss, XIs, batting
+    var undoneSwap = isSwapEv(poppedBall);
+    if (eventCount(score) === 0) {
+      // Back to event zero: pre-start state. Setup (toss, XIs, batting
       // first) lives on the match record and is preserved; the score
       // record is removed so "start innings" begins cleanly. The redo
       // snapshot (separate key) lets Redo restart the match exactly.
+      // (A swap-only log undoes to here too: undoing the swap restores
+      // the opening ends, then the match is back at its start.)
       pushRedo(matchId, { kind: 'restore', score: snapshotBefore });
       localStorage.removeItem(scoreKey(matchId));
       match.status = 'upcoming'; match.result = null; saveMatch(match);
       return { ok: true, ballsRemaining: 0, inningsReopened: inningsReopened,
-        matchResetToUpcoming: true, currentInnings: 0 };
+        matchResetToUpcoming: true, currentInnings: 0, undoneSwap: undoneSwap };
     }
     pushRedo(matchId, { kind: 'ball', inningsIndex: score.currentInnings,
       ball: poppedBall, endedManually: endedManuallyWas, droppedInnings: droppedInnings });
     score.status = 'live';
     saveScore(score, user ? user.id : undefined);
     return { ok: true, ballsRemaining: remaining, inningsReopened: inningsReopened,
-      matchResetToUpcoming: false, currentInnings: score.currentInnings };
+      matchResetToUpcoming: false, currentInnings: score.currentInnings, undoneSwap: undoneSwap };
   }
 
   function loadScore(matchId) { return read(scoreKey(matchId), null); }
@@ -557,9 +654,11 @@
     getTournament: getTournament, getMatch: getMatch, saveTournament: saveTournament, saveMatch: saveMatch,
     deleteTournament: deleteTournament, deleteMatch: deleteMatch, resetScore: resetScore,
     loadScore: loadScore, saveScore: saveScore, newScoreRecord: newScoreRecord,
-    ballCount: ballCount, undoLastBall: undoLastBall,
+    ballCount: ballCount, eventCount: eventCount, undoLastBall: undoLastBall,
     loadRedo: loadRedo, saveRedo: saveRedo, clearRedo: clearRedo, redoCount: redoCount,
-    redoLastBall: redoLastBall, appendBall: appendBall,
+    redoLastBall: redoLastBall, appendBall: appendBall, appendSwap: appendSwap,
+    isStandalone: isStandalone, resolveMatchContext: resolveMatchContext,
+    createStandaloneMatch: createStandaloneMatch, addStandalonePlayer: addStandalonePlayer,
     parseBulkNames: parseBulkNames, bulkAddPlayers: bulkAddPlayers,
     exportDataset: exportDataset, importDataset: importDataset, validateDataset: validateDataset,
     exportTournament: exportTournament, seedIfNeeded: seedIfNeeded, seedFresh: seedFresh,

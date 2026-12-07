@@ -20,6 +20,13 @@
  *   bowlerId, strikerId, nonStrikerId      // snapshot at ball start
  * }
  *
+ * The event log may also contain NON-BALL swap events (scorer pressed
+ * "Swap batters"): { type:'swap', at:ISO }. A swap exchanges the
+ * striker/non-striker ends; it is not a legal ball, does not count as
+ * a ball faced, and does not affect the over, bowler, partnership, or
+ * stats — it only changes who faces the next ball. Keeping it in the
+ * event log makes replay, undo, and redo exact.
+ *
  * Run accounting:
  *   normal:    total = batRuns; batter += batRuns; bowler += batRuns
  *   wide:      total = widePenalty + extraRuns; bowler += total; batter += 0; not a legal ball, not a ball faced
@@ -217,6 +224,34 @@
     var tmp = state.strikerId; state.strikerId = state.nonStrikerId; state.nonStrikerId = tmp;
   }
 
+  function isSwapEvent(ev) { return !!ev && ev.type === 'swap'; }
+
+  // A swap is only meaningful with both batters at the crease during a
+  // live innings: not before openers are set, not after the innings
+  // ends, and not while a new-batter selection is pending. A pending
+  // bowler change does NOT block a swap (both ends are occupied).
+  function validateSwap(state) {
+    if (state.inningsEnded) return { ok: false, error: 'Innings has ended.' };
+    if (state.pendingBatterEnd) return { ok: false, error: 'Choose the incoming batter first.' };
+    if (!state.strikerId || !state.nonStrikerId) return { ok: false, error: 'Both batters must be set.' };
+    if (state.strikerId === state.nonStrikerId) return { ok: false, error: 'Striker and non-striker cannot be the same player.' };
+    return { ok: true };
+  }
+
+  // Apply a swap event: exchange ends and record the event (with a
+  // zero-run, non-legal computed block so over history / last-5-overs
+  // derivations treat it uniformly). The partnership is unchanged —
+  // the same pair is still batting.
+  function applySwap(state, rawEvent) {
+    var v = validateSwap(state);
+    if (!v.ok) return { ok: false, error: v.error, state: state };
+    swapEnds(state);
+    var ev = { type: 'swap', at: (rawEvent && rawEvent.at) || null,
+      computed: { totalRuns: 0, isLegal: false, wasFreeHit: false, penalty: 0, description: '⇄' } };
+    state.balls.push(ev);
+    return { ok: true, state: state, computed: ev.computed };
+  }
+
   function applyBall(state, rawBall) {
     var ball = clone(rawBall);
     ball.batRuns = ball.batRuns || 0; ball.extraRuns = ball.extraRuns || 0;
@@ -383,7 +418,7 @@
     var state = createState(config);
     var errors = [];
     (balls || []).forEach(function (b, i) {
-      var r = applyBall(state, b);
+      var r = isSwapEvent(b) ? applySwap(state, b) : applyBall(state, b);
       if (!r.ok) errors.push({ index: i, error: r.error });
     });
     state.replayErrors = errors;
@@ -497,6 +532,7 @@
   }
 
   var api = { createState: createState, applyBall: applyBall, replay: replay,
+    applySwap: applySwap, validateSwap: validateSwap, isSwapEvent: isSwapEvent,
     validateBall: validateBall, setIncomingBatter: setIncomingBatter, setBowler: setBowler,
     getAvailableBatters: getAvailableBatters, getEligibleBowlers: getEligibleBowlers,
     battingCard: battingCard, bowlingCard: bowlingCard, summary: summary,
