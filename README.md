@@ -46,6 +46,12 @@ One-time setup, about five minutes:
    *Import & replace dataset*. Passwords keep working (legacy local hashes
    are upgraded to bcrypt on first login).
 
+The whole API ships as **one** serverless function
+(`api/[...path].js`, a catch-all dispatcher over `api/_lib/handlers.js`),
+so the deployment stays within Vercel's Hobby-plan limit of 12
+Serverless Functions per deployment — no paid plan needed. All
+`/api/*` URLs behave exactly as listed below.
+
 Cloud notes: live updates poll every ~2.5 seconds, so spectators see a new
 ball within a few seconds. Two scorers can score the same match from
 different phones: score writes are version-checked, and a ball entered
@@ -393,7 +399,8 @@ js/pdf.js                   Hand-written PDF scorecard generator (pure, Node-tes
 js/config.js                Backend config (API base, probe timeout, poll interval)
 js/backend.js               Local/cloud data backend: mode detect, cloud cache + polling, version-checked score writes with 409 recompute
 js/app.js                   Router, all views, scoring UI, toasts/modals
-api/                        Vercel serverless functions (Node, CommonJS)
+api/[...path].js            Single catch-all Vercel function dispatching every /api/* route (Hobby 12-function limit)
+api/                        Vercel serverless API (Node, CommonJS)
 api/_lib/db.js              Neon Postgres + in-memory test double (JSONB documents, version-checked scores, tombstones)
 api/_lib/auth.js            bcrypt passwords (legacy FNV upgrade), JWT sessions with dataset epoch
 api/_lib/handlers.js        All endpoint logic; re-checks permissions via js/permissions.js
@@ -407,7 +414,7 @@ tests/api.test.js           Node tests for the cloud API handlers vs in-memory D
 package.json                API dependencies (@neondatabase/serverless, bcryptjs, jsonwebtoken) + npm test
 vercel.json                 Vercel function config + no-store API headers
 .env.example                DATABASE_URL / JWT_SECRET / SETUP_TOKEN reference
-docs/SRS.md                 Software Requirements Specification (v2.0, incl. cloud API)
+docs/SRS.md                 Software Requirements Specification (v2.0.1, incl. cloud API)
 README.md                   This file
 ```
 
@@ -434,8 +441,9 @@ Routes: `#/` home · `#/tournaments` · `#/tournament/:id?tab=overview|fixtures|
 npm test
 ```
 
-runs all six suites (164 tests): scoring (20), storage (36), stats (7),
-scroll (5), pdf (7), and the cloud API (89). Individual suites:
+runs all six suites (197 tests): scoring (20), storage (36), stats (7),
+scroll (5), pdf (7), and the cloud API (122, including catch-all
+routing tests). Individual suites:
 `node tests/<name>.test.js`.
 
 API tests run the real handlers against an in-memory database: setup

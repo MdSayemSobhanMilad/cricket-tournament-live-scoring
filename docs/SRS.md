@@ -7,7 +7,7 @@
 | Project | Cricket Tournament & Live Scoring — vanilla-JS web app with optional Vercel cloud backend |
 | Author / Owner | Md Sayem Sobhan Milad |
 | Repository | https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring |
-| Document version | 2.0 |
+| Document version | 2.0.1 |
 | Date | 7 December 2026 |
 | Application version | v8 (v7 + Vercel cloud mode: serverless API, Neon Postgres, server-side auth, multi-device live sync) |
 | Technology | Plain HTML5, CSS3, vanilla JavaScript (ES5-style, UMD modules); no frontend frameworks, no build tools, no external/CDN resources. Cloud mode adds plain Node.js Vercel serverless functions (`api/`) |
@@ -85,8 +85,8 @@ Out of scope: payments, messaging, ball-tracking/video features, and push-based 
 
 1. Project repository: https://github.com/MdSayemSobhanMilad/cricket-tournament-live-scoring
 2. `README.md` in the repository (run instructions, schema, permission matrix).
-3. Source modules: `js/scoring.js`, `js/points.js`, `js/settings.js`, `js/stats.js`, `js/storage.js`, `js/auth.js`, `js/permissions.js`, `js/scrollkeeper.js`, `js/pdf.js`, `js/config.js`, `js/backend.js`, `js/app.js`; cloud API: `api/_lib/db.js`, `api/_lib/auth.js`, `api/_lib/handlers.js`, `api/_lib/http.js` plus thin route files under `api/`.
-4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js`, `tests/api.test.js` (164 automated tests).
+3. Source modules: `js/scoring.js`, `js/points.js`, `js/settings.js`, `js/stats.js`, `js/storage.js`, `js/auth.js`, `js/permissions.js`, `js/scrollkeeper.js`, `js/pdf.js`, `js/config.js`, `js/backend.js`, `js/app.js`; cloud API: `api/[...path].js` (single catch-all dispatcher) plus `api/_lib/db.js`, `api/_lib/auth.js`, `api/_lib/handlers.js`, `api/_lib/http.js`.
+4. Test suites: `tests/scoring.test.js`, `tests/storage.test.js`, `tests/stats.test.js`, `tests/scroll.test.js`, `tests/pdf.test.js`, `tests/api.test.js` (197 automated tests).
 5. Vercel documentation (serverless functions, environment variables) and Neon documentation (`@neondatabase/serverless` driver, Vercel Marketplace integration).
 
 ### 1.5 Document Conventions
@@ -368,6 +368,7 @@ Permission hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewe
 - **FR-API-12 (activity)** — The server shall log key mutations itself (setup seed, logins, user create/update/reset-password/delete, assignment add/remove, full export, import, reset) with the caller's userId. `POST /api/activity` accepts client-posted UI-level entries (ball/undo/redo/swap/toss/XI/start/finish etc.) for logged-in users with length validation, preserving the local log's exact texts; `GET /api/activity` (admin) returns the latest 200. The log retains the latest 1000 entries.
 - **FR-API-13 (stamps & retention)** — Every mutation stamps `updated_at` server-side; scores bump `version`. Tombstones are pruned after 7 days; watermark filters use `>=` so same-millisecond mutations are never missed (clients dedupe by version/timestamp equality).
 - **FR-API-14 (local-mode parity)** — Local mode shall keep all v7 behavior and tests unchanged; the backend refactor (pure `scoreOps`, async facades) shall not change local storage keys, formats, or user-visible behavior.
+- **FR-API-15 (single-function packaging)** — The cloud API shall ship as one Vercel serverless function, `api/[...path].js`, a catch-all dispatcher over `api/_lib/handlers.js` (helpers under `api/_lib/` are not functions), keeping the deployment within Vercel's Hobby-plan limit of 12 Serverless Functions per deployment. Every endpoint URL, status code, and body in FR-API-02…12 shall be unchanged; route params are URL-decoded and merged with query-string values exactly as file routing provided them; unknown `/api/*` paths return `404 {error:'not-found'}` and known paths with unsupported methods return 405.
 
 ---
 
@@ -539,7 +540,7 @@ Hierarchy: **Admin > Owner = Co-owner > Co-organizer > Scorer > Viewer > Public*
 
 ## 9. Verification & Validation
 
-Automated Node test suites (run: `npm test`, or `node tests/<suite>.test.js` individually), 164 tests total, all passing at v8:
+Automated Node test suites (run: `npm test`, or `node tests/<suite>.test.js` individually), 197 tests total, all passing at v8:
 
 | Suite | Tests | Coverage |
 |---|---|---|
@@ -548,7 +549,7 @@ Automated Node test suites (run: `npm test`, or `node tests/<suite>.test.js` ind
 | `tests/stats.test.js` | 7 | MoM points arithmetic and tiers, bowler-beats-batter, tie-breaks, NR/tie handling, tournament aggregates (averages, HS*, BBI, caps) |
 | `tests/scroll.test.js` | 5 | Scroll save/restore round-trip, route-key preservation logic |
 | `tests/pdf.test.js` | 7 | PDF structure and xref offsets, content/footers, multi-page pagination, WinAnsi sanitization, model assembly, filenames |
-| `tests/api.test.js` | 89 | Cloud handlers vs in-memory DB: setup idempotency + token guard, login (ok/bad/deactivated), JWT requirement + epoch invalidation after reset/import, user management + delete reference-stripping, assignments (co-organizer cannot grant co-owner, owner protected, self-removal, assignments-via-PUT rejected, stale PUT 409), match diff-authorization (edit/setup/score/award/scorers groups, standalone squad lock, tournament move, status transitions), score version conflicts (409 + retry, redo round-trip, completed lock, organizer-only MoM), state/changes watermarks + tombstones + epoch refetch, private-tournament visibility, delete permissions + cascades (incl. co-owner), export/import round-trip, legacy FNV password upgrade to bcrypt, activity logging, factory reset reseeding |
+| `tests/api.test.js` | 122 | Cloud handlers vs in-memory DB: setup idempotency + token guard, login (ok/bad/deactivated), JWT requirement + epoch invalidation after reset/import, user management + delete reference-stripping, assignments (co-organizer cannot grant co-owner, owner protected, self-removal, assignments-via-PUT rejected, stale PUT 409), match diff-authorization (edit/setup/score/award/scorers groups, standalone squad lock, tournament move, status transitions), score version conflicts (409 + retry, redo round-trip, completed lock, organizer-only MoM), state/changes watermarks + tombstones + epoch refetch, private-tournament visibility, delete permissions + cascades (incl. co-owner), export/import round-trip, legacy FNV password upgrade to bcrypt, activity logging, factory reset reseeding |
 
 Integration verification at v8 (beyond the unit suites): (a) an HTTP smoke test driving the real Vercel route modules over HTTP against the in-memory DB — health/setup gating, login, tournament + assignments, match start, two scorers racing (stale write 409 → refetch → recompute → no ball lost), public state, changes watermark, finish lock, export, lazy completed-score fetch (25/25 checks); (b) a two-device jsdom test loading the real frontend against the real API — cloud detection + badge, UI login/tournament/bulk-players/fixtures/setup/start, scoring, a second public device seeing the live score and polling updates, a second scorer's stale ball refused without loss or double-count, fresh ball applied, cross-device undo visibility (18/18 checks); (c) a local-mode jsdom test confirming unchanged local behavior (12/12 checks). Earlier jsdom smoke tests covered the v6 flows (standalone creation → players → setup → scoring → swap/undo → delete-match prominence and cascades).
 
@@ -590,6 +591,8 @@ Candidate future enhancements: push-based live sync (WebSocket/SSE); super-over 
 6. Log in as `admin` / `admin123`, change the password, create helper accounts, and assign co-owners/scorers — they now work from their own devices.
 7. Migrating local data: export the full dataset JSON in local mode (Admin → Data), then import it in cloud mode as admin (FR-DAT-01); legacy passwords keep working and upgrade to bcrypt on first login.
 
+The API deploys as a single catch-all serverless function (`api/[...path].js`, FR-API-15), so the free Hobby plan's 12-function-per-deployment limit is satisfied with room to spare; no paid plan is required.
+
 ### Appendix B — Man of the Match Formula (Quick Reference)
 
 Batting: runs + 1/four + 2/six + milestones (50:+10, 100:+15 more) + SR bonus (≥10 balls: SR≥150:+10, SR≥200:+20) + not-out:+5.
@@ -613,16 +616,16 @@ js/pdf.js                   Hand-written PDF scorecard generator (pure)
 js/config.js                Backend config (API base, probe timeout, poll interval)
 js/backend.js               Local/cloud backend: mode detect, cache + polling, version-checked writes
 js/app.js                   Router, views, scoring UI, toasts/modals
-api/*.js, api/**/*.js       Vercel serverless route files (thin HTTP adapters)
+api/[...path].js            Single catch-all Vercel function dispatching all /api/* routes (FR-API-15)
 api/_lib/db.js              Neon + in-memory data layer (JSONB, versions, tombstones)
 api/_lib/auth.js            bcrypt/JWT auth with epoch invalidation
 api/_lib/handlers.js        Endpoint logic with server-side permission re-checks
 api/_lib/http.js            HTTP adapter (auth, body parsing, setup guard)
-tests/*.test.js             164 Node tests (6 suites)
+tests/*.test.js             197 Node tests (6 suites)
 package.json                API dependencies + npm test
 vercel.json                 Vercel function config + no-store API headers
 docs/SRS.md                 This document
 README.md                   Run/deploy guide, schema, matrix, limitations
 ```
 
-*End of SRS v2.0.*
+*End of SRS v2.0.1.*

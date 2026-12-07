@@ -287,6 +287,110 @@ function scoreData(matchId, balls) {
   check('matches cascaded', (await db.getMatch('m_1')) === null);
   check('score cascaded', (await db.getScore('m_1')) === null);
 
+  section('Catch-all dispatcher routing (api/[...path].js)');
+  var dispatch = require('../api/[...path].js');
+  function seg(path) { return path.split('/').filter(function (s) { return s !== ''; }); }
+  var routeCases = [
+    ['health', {}], ['setup', {}], ['state', {}], ['changes', {}],
+    ['settings', {}], ['export', {}], ['import', {}], ['reset', {}],
+    ['activity', {}], ['auth/login', {}], ['auth/me', {}],
+    ['auth/change-password', {}],
+    ['tournaments/t_9', { id: 't_9' }],
+    ['tournaments/t_9/assignments', { id: 't_9' }],
+    ['tournaments/t_9/assignments/u_9', { id: 't_9', userId: 'u_9' }],
+    ['matches/m_9', { id: 'm_9' }],
+    ['matches/m_9/reset-score', { id: 'm_9' }],
+    ['scores/m_9', { matchId: 'm_9' }],
+    ['users', {}], ['users/u_9', { id: 'u_9' }]
+  ];
+  var allMatched = routeCases.every(function (c) {
+    var m = dispatch._matchRoute(seg(c[0]));
+    if (!m) return false;
+    return Object.keys(c[1]).every(function (k) { return m.params[k] === c[1][k]; });
+  });
+  check('every endpoint pattern matches with params', allMatched);
+  check('unknown path does not match', dispatch._matchRoute(seg('nope')) === null);
+  check('bare /tournaments does not match', dispatch._matchRoute(seg('tournaments')) === null);
+  check('extra segment does not match', dispatch._matchRoute(seg('auth/login/extra')) === null);
+  check('segments from Vercel query.path array',
+    JSON.stringify(dispatch._segmentsFromReq({ query: { path: ['scores', 'm_1'] }, url: '/api/scores/m_1' })) === '["scores","m_1"]');
+  check('segments from URL fallback decode ids',
+    JSON.stringify(dispatch._segmentsFromReq({ url: '/api/tournaments/t%20x/assignments' })) === '["tournaments","t x","assignments"]');
+  check('trailing slash tolerated',
+    JSON.stringify(dispatch._segmentsFromReq({ url: '/api/health/' })) === '["health"]');
+
+  function mockRes() {
+    return { statusCode: 0, headers: {}, body: '',
+      setHeader: function (k, v) { this.headers[k] = v; },
+      end: function (b) { this.body = b || ''; } };
+  }
+  async function httpCall(method, url, opts) {
+    opts = opts || {};
+    var req = { method: method, url: url, headers: opts.headers || {}, body: opts.body };
+    if (opts.query !== undefined) req.query = opts.query;
+    var res = mockRes();
+    await dispatch(req, res);
+    var json = null;
+    try { json = JSON.parse(res.body); } catch (e) { /* leave null */ }
+    return { status: res.statusCode, json: json };
+  }
+
+  r = await httpCall('GET', '/api/health');
+  check('dispatch GET /api/health -> 200', r.status === 200 && r.json.ok === true && r.json.mode === 'cloud');
+  r = await httpCall('GET', '/api/health', { query: { path: ['health'] } });
+  check('dispatch via query.path array -> 200', r.status === 200);
+  r = await httpCall('GET', '/api/definitely-not-a-route');
+  check('dispatch unknown path -> 404 JSON', r.status === 404 && r.json.error === 'not-found');
+  r = await httpCall('POST', '/api/health');
+  check('dispatch wrong method -> 405', r.status === 405 && r.json.error === 'method-not-allowed');
+  r = await httpCall('GET', '/api/users');
+  check('dispatch GET /api/users -> 405 (POST only)', r.status === 405);
+  r = await httpCall('GET', '/api/setup?token=test-setup-token');
+  check('dispatch setup with ?token= in URL -> 200 idempotent', r.status === 200 && r.json.seeded === false);
+  r = await httpCall('POST', '/api/auth/login', { body: { username: 'admin', password: 'admin123' } });
+  check('dispatch login -> 200 + token', r.status === 200 && !!r.json.token);
+  var dAuth = { authorization: 'Bearer ' + r.json.token };
+  r = await httpCall('GET', '/api/auth/me', { headers: dAuth });
+  check('dispatch me with Bearer -> 200', r.status === 200 && r.json.user.username === 'admin');
+  r = await httpCall('PUT', '/api/tournaments/t_disp', { headers: dAuth, body: { data: tournamentData('t_disp', 'Dispatch Cup') } });
+  check('dispatch PUT tournament -> 200', r.status === 200 && r.json.tournament.id === 't_disp');
+  r = await httpCall('PUT', '/api/tournaments/t%20disp2', { headers: dAuth, body: { data: tournamentData('t disp2', 'Encoded Cup') } });
+  check('dispatch URL-encoded id reaches handler decoded', r.status === 200 && r.json.tournament.id === 't disp2');
+  r = await httpCall('POST', '/api/users', { headers: dAuth, body: { username: 'disp1', password: 'secret1', displayName: 'Disp One' } });
+  check('dispatch create user -> 200', r.status === 200 && !!r.json.user.id);
+  var dispUserId = r.json.user.id;
+  r = await httpCall('POST', '/api/tournaments/t_disp/assignments', { headers: dAuth, body: { userId: dispUserId, role: 'scorer' } });
+  check('dispatch POST assignment -> 200', r.status === 200);
+  r = await httpCall('DELETE', '/api/tournaments/t_disp/assignments/' + dispUserId, { headers: dAuth });
+  check('dispatch DELETE assignment (userId param) -> 200', r.status === 200);
+  r = await httpCall('PUT', '/api/matches/m_disp', { headers: dAuth, body: { data: matchData('m_disp', 't_disp') } });
+  check('dispatch PUT match -> 200', r.status === 200);
+  r = await httpCall('PUT', '/api/scores/m_disp', { headers: dAuth, body: { data: scoreData('m_disp', 1), redo: [], expectedVersion: 0 } });
+  check('dispatch PUT score -> version 1', r.status === 200 && r.json.version === 1);
+  r = await httpCall('GET', '/api/scores/m_disp');
+  check('dispatch GET score (public) -> 200', r.status === 200 && r.json.version === 1);
+  r = await httpCall('POST', '/api/matches/m_disp/reset-score', { headers: dAuth, body: {} });
+  check('dispatch reset-score -> 200', r.status === 200 && r.json.match.status === 'upcoming');
+  r = await httpCall('PUT', '/api/settings', { headers: dAuth, body: { data: { squadSize: 11 } } });
+  check('dispatch PUT settings -> 200', r.status === 200);
+  r = await httpCall('GET', '/api/state', { headers: dAuth });
+  check('dispatch state -> 200 with epoch', r.status === 200 && r.json.epoch != null);
+  var dEpoch = r.json.epoch;
+  r = await httpCall('GET', '/api/changes?since=1970-01-01T00:00:00.000Z&epoch=' + encodeURIComponent(dEpoch));
+  check('dispatch changes keeps ?since=&epoch= -> 200', r.status === 200 && !r.json.epochChanged);
+  r = await httpCall('GET', '/api/export?tournamentId=t_disp', { headers: dAuth });
+  check('dispatch export keeps ?tournamentId= -> 200', r.status === 200 && r.json.kind === 'tournament');
+  r = await httpCall('DELETE', '/api/users/' + dispUserId, { headers: dAuth });
+  check('dispatch DELETE user -> 200', r.status === 200);
+  r = await httpCall('DELETE', '/api/matches/m_disp', { headers: dAuth });
+  check('dispatch DELETE match -> 200', r.status === 200);
+  r = await httpCall('DELETE', '/api/tournaments/t_disp', { headers: dAuth });
+  check('dispatch DELETE tournament -> 200', r.status === 200);
+  r = await httpCall('POST', '/api/activity', { headers: dAuth, body: { action: 'dispatch.test', details: 'via catch-all' } });
+  check('dispatch POST activity -> 200', r.status === 200);
+  r = await httpCall('GET', '/api/activity', { headers: dAuth });
+  check('dispatch GET activity -> 200', r.status === 200 && r.json.activity.some(function (e) { return e.action === 'dispatch.test'; }));
+
   console.log('\n' + passed + ' passed, ' + failed + ' failed');
   process.exit(failed ? 1 : 0);
 })().catch(function (e) {
